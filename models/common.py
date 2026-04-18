@@ -1127,7 +1127,6 @@ class Annotator:
     def __init__(self, im, line_width=None, font_size=None, font="Arial.ttf", pil=False, example="abc"):
         """Initialize Annotator with given image and annotation parameters."""
         assert im.data.contiguous, "Image not contiguous. Apply np.ascontiguousarray(im) to Annotator() input images."
-        nonlocal line_width, font_size
         self.pil = pil or not is_ascii(example)
         if self.pil:
             self.im = im if isinstance(im, Image.Image) else Image.fromarray(im)
@@ -1299,4 +1298,8 @@ def resample_segments(segments, n=1000):
         list of resampled segment coordinates.
     """
     for i, s in enumerate(segments):
-        s = np.concatenate((s, s[0:
+        s = np.concatenate((s, s[0:1, :]), axis=0)
+        x = np.linspace(0, len(s) - 1, n)
+        xp = np.arange(len(s))
+        segments[i] = np.concatenate([np.interp(x, xp, s[:, i]) for i in range(2)]).reshape(2, -1).T  # segment xy
+    return segments

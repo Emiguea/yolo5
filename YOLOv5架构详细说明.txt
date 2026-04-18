@@ -1,1299 +1,648 @@
 ================================================================================
-                         YOLOv5改进版架构详细说明
+                              YOLOv5 架构详细说明
+                      (改进版：BiFPN + CIoU Loss)
 ================================================================================
 
-                    基于改进YOLOv5s的目标检测算法研究
-                        
-                核心改进：BiFPN特征融合 + CIoU损失函数
-
-================================================================================
-目录：
-1. YOLOv5整体架构概览
-2. 详细的代码解析
-   2.1 Backbone（骨干网络）
-   2.2 Neck（颈部网络）- 原始PANet vs 改进的BiFPN
-   2.3 Head（检测头）
-3. BiFPN特征融合深度解析
-   3.1 BiFPN的核心思想
-   3.2 代码实现详细解读
-   3.3 与PANet的对比
-4. CIoU损失函数详解
-   4.1 IoU家族的发展历程
-   4.2 CIoU的数学原理
-   4.3 代码实现
-5. 整体数据流图
-6. 训练流程说明
-7. 推理流程说明
+一、整体架构概述
 ================================================================================
 
---------------------------------------------------------------------------------
-1. YOLOv5整体架构概览
---------------------------------------------------------------------------------
+YOLOv5 的整体架构主要分为三个部分：
+1. Backbone（骨干网络）：CSPDarknet53
+2. Neck（颈部网络）：原始 PANet，改进版为 BiFPN
+3. Head（检测头）：YOLOv3 Detection Head
 
-YOLOv5采用经典的一阶段目标检测架构，由三大部分组成：
+改进点说明：
+- 原始 PANet → 改进为 BiFPN（双向特征金字塔网络）
+- 原始 GIoU Loss → 改进为 CIoU Loss（完全交并比损失）
 
-                    ┌─────────────────────────────────────────────────┐
-                    │                  输入图像                          │
-                    │              (batch, 3, 640, 640)                │
-                    └─────────────────────┬───────────────────────────┘
-                                          │
-                    ┌─────────────────────▼───────────────────────────┐
-                    │              Backbone（骨干网络）                  │
-                    │         CSPDarknet53 + SPPF（空间金字塔池化）    │
-                    │                                                   │
-                    │   作用：提取图像的多尺度特征                        │
-                    │   输出：P3, P4, P5 三个不同尺度的特征图            │
-                    │         P3: 1/8  分辨率 (batch, 256, 80, 80)    │
-                    │         P4: 1/16 分辨率 (batch, 512, 40, 40)    │
-                    │         P5: 1/32 分辨率 (batch, 1024, 20, 20)   │
-                    └─────────────────────┬───────────────────────────┘
-                                          │
-                    ┌─────────────────────▼───────────────────────────┐
-                    │                Neck（颈部网络）                    │
-                    │                                                   │
-                    │  原始YOLOv5: PANet（路径聚合网络）                │
-                    │    - 只包含自顶向下和一条自底向上的路径            │
-                    │    - 简单的特征拼接，无权重                        │
-                    │                                                   │
-                    │  改进版: BiFPN（双向特征金字塔网络）              │
-                    │    - 双向路径：自顶向下 + 自底向上（两次！）      │
-                    │    - 可学习的权重融合，让模型自动学习特征重要性   │
-                    │    - 残差连接，保留原始特征信息                   │
-                    │                                                   │
-                    │  作用：融合多尺度特征，增强小目标检测能力           │
-                    └─────────────────────┬───────────────────────────┘
-                                          │
-                    ┌─────────────────────▼───────────────────────────┐
-                    │                Head（检测头）                      │
-                    │                                                   │
-                    │  三个检测头，对应三个不同尺度：                    │
-                    │  - P3检测头：检测小目标（80x80特征图）            │
-                    │  - P4检测头：检测中等目标（40x40特征图）          │
-                    │  - P5检测头：检测大目标（20x20特征图）            │
-                    │                                                   │
-                    │  每个检测头预测：                                  │
-                    │  - 边界框坐标 (x, y, w, h)                       │
-                    │  - 目标置信度 (objectness)                        │
-                    │  - 类别概率 (class probabilities)                 │
-                    └─────────────────────┬───────────────────────────┘
-                                          │
-                    ┌─────────────────────▼───────────────────────────┐
-                    │                输出结果                            │
-                    │                                                   │
-                    │  格式：(batch, 25200, 85)                        │
-                    │        25200 = 3个尺度 × 3个锚框 × 特征图像素数  │
-                    │        85 = 4(坐标) + 1(置信度) + 80(类别)      │
-                    │                                                   │
-                    │  后处理：NMS（非极大值抑制）去除重叠检测框         │
-                    └─────────────────────────────────────────────────┘
-
-================================================================================
-2. 详细的代码解析
+二、Backbone 骨干网络 - CSPDarknet53
 ================================================================================
 
---------------------------------------------------------------------------------
-2.1 Backbone（骨干网络）- CSPDarknet53
---------------------------------------------------------------------------------
+2.1 核心组件：C3 模块
+-------------------------------------------------------------------------------
+文件位置：models/common.py:373-387
 
-位置：models/common.py 中的 Conv, C3, SPPF 模块
+C3 模块是 CSP (Cross Stage Partial) 结构的实现：
 
-【核心模块说明】
-
-1. Conv模块（最基础的卷积块）
-   ┌─────────────────────────────────────────────────────────────┐
-   │  class Conv(nn.Module):                                      │
-   │      """Standard convolution with batch norm and activation"""│
-   │                                                               │
-   │      def __init__(self, c1, c2, k=1, s=1, p=None, g=1,     │
-   │                   d=1, act=True):                             │
-   │          # c1: 输入通道数                                      │
-   │          # c2: 输出通道数                                      │
-   │          # k:  卷积核大小                                      │
-   │          # s:  步长                                            │
-   │                                                               │
-   │          self.conv = nn.Conv2d(                               │
-   │              c1, c2, k, s, autopad(k, p, d),                │
-   │              groups=g, dilation=d, bias=False                 │
-   │          )                                                     │
-   │          self.bn = nn.BatchNorm2d(c2)                        │
-   │          self.act = nn.SiLU()  # Swish激活函数               │
-   │                                                               │
-   │      def forward(self, x):                                    │
-   │          return self.act(self.bn(self.conv(x)))              │
-   │                                                               │
-   │  数据流：输入 ──► Conv2d ──► BatchNorm2d ──► SiLU ──► 输出  │
-   └─────────────────────────────────────────────────────────────┘
-
-   设计要点：
-   - 使用BatchNorm2d加速训练收敛
-   - 使用SiLU（Swish）激活函数，比ReLU性能更好
-   - autopad自动计算padding，确保输出尺寸正确
-
-2. C3模块（CSP Bottleneck with 3 Convolutions）
-   ┌─────────────────────────────────────────────────────────────┐
-   │  这是YOLOv5中最核心的模块，基于CSP（Cross Stage Partial）思想  │
-   │                                                               │
-   │  C3结构：                                                     │
-   │                                                               │
-   │      ┌────────────────── 输入 ───────────────────┐          │
-   │      │                                              │          │
-   │      ▼                                              ▼          │
-   │  ┌────────┐                                 ┌────────┐       │
-   │  │ Conv1x1│                                 │ Conv1x1│       │
-   │  │ (c1->c_)│                                 │ (c1->c_)│       │
-   │  └────┬───┘                                 └────┬───┘       │
-   │       │                                            │          │
-   │       ▼                                            │          │
-   │  ┌─────────────────────────────────┐              │          │
-   │  │ n × Bottleneck 残差块           │              │          │
-   │  │  ┌─────────┐                    │              │          │
-   │  │  │ 输入    │                    │              │          │
-   │  │  │   │     │                    │              │          │
-   │  │  │   ▼     │                    │              │          │
-   │  │  │ Conv1x1 │                    │              │          │
-   │  │  │ Conv3x3 │                    │              │          │
-   │  │  │   │     │                    │              │          │
-   │  │  │   +─────┘  (残差连接)        │              │          │
-   │  │  └─────────┘                    │              │          │
-   │  └─────────────────────────────────┘              │          │
-   │       │                                            │          │
-   │       └──────────────────┬─────────────────────────┘          │
-   │                          ▼                                     │
-   │                    ┌──────────┐                               │
-   │                    │  Concat  │  (通道拼接)                   │
-   │                    └────┬─────┘                               │
-   │                         ▼                                     │
-   │                    ┌──────────┐                               │
-   │                    │ Conv1x1  │  (c_*2 -> c2)                │
-   │                    └────┬─────┘                               │
-   │                         ▼                                     │
-   │                      输出                                     │
-   └─────────────────────────────────────────────────────────────┘
-
-   设计优势：
-   1. 分流设计：将特征分为两条路径，一条经过多个Bottleneck，一条直接通过
-   2. 梯度流改善：CSP结构让梯度可以在两条路径中流动，缓解梯度消失
-   3. 计算效率：比原始CSPDarknet更高效，参数更少
-
-3. SPPF模块（Spatial Pyramid Pooling - Fast）
-   ┌─────────────────────────────────────────────────────────────┐
-   │  作用：多尺度特征融合，增大感受野                               │
-   │                                                               │
-   │  传统SPP：                                                    │
-   │      输入 ──► Conv1x1 ──► 并行 MaxPool(5,9,13) ──► Concat  │
-   │                                                               │
-   │  快速SPPF（YOLOv5改进）：                                     │
-   │      输入 ──► Conv1x1 ──► MaxPool(5) ──► MaxPool(5)        │
-   │                                      │                │       │
-   │                                      └──────┬─────────┘       │
-   │                                             ▼                 │
-   │                                        Concat所有特征          │
-   │                                                               │
-   │  代码实现：                                                    │
-   │  class SPPF(nn.Module):                                       │
-   │      def __init__(self, c1, c2, k=5):                        │
-   │          c_ = c1 // 2                                          │
-   │          self.cv1 = Conv(c1, c_, 1, 1)                       │
-   │          self.cv2 = Conv(c_ * 4, c2, 1, 1)                  │
-   │          self.m = nn.MaxPool2d(kernel_size=k, stride=1,      │
-   │                                 padding=k//2)                  │
-   │                                                               │
-   │      def forward(self, x):                                    │
-   │          x = self.cv1(x)                                      │
-   │          y1 = self.m(x)        # 第一次池化                   │
-   │          y2 = self.m(y1)       # 第二次池化                   │
-   │          y3 = self.m(y2)       # 第三次池化                   │
-   │          # 拼接：原始特征 + 3次池化结果                        │
-   │          return self.cv2(torch.cat((x, y1, y2, y3), 1))     │
-   │                                                               │
-   │  优势：                                                        │
-   │  - 传统SPP需要3个不同大小的池化核，计算较慢                    │
-   │  - SPPF使用串行的相同池化核，利用多次池化达到相同效果          │
-   │  - 速度提升约2-3倍！                                          │
-   └─────────────────────────────────────────────────────────────┘
-
-【完整的Backbone流程（以yolov5s-bifpn.yaml为例）】
-
-层号 | 模块           | 输入尺寸          | 输出尺寸          | 说明
------|----------------|-------------------|-------------------|-------------------
-0    | Conv(64,6,2,2)| (3,640,640)      | (64,320,320)     | P1/2，初始卷积
-1    | Conv(128,3,2) | (64,320,320)     | (128,160,160)    | P2/4
-2    | C3(128)       | (128,160,160)    | (128,160,160)    | 特征提取
-3    | Conv(256,3,2) | (128,160,160)    | (256,80,80)      | P3/8，小目标特征
-4    | C3(256)       | (256,80,80)      | (256,80,80)      │ 保存用于BiFPN
-5    | Conv(512,3,2) | (256,80,80)      | (512,40,40)      │ P4/16，中目标特征
-6    | C3(512)       | (512,40,40)      | (512,40,40)      │ 保存用于BiFPN
-7    | Conv(1024,3,2)| (512,40,40)      | (1024,20,20)     │ P5/32，大目标特征
-8    | C3(1024)      | (1024,20,20)     | (1024,20,20)     │ 特征提取
-9    | SPPF(1024,5)  | (1024,20,20)     | (1024,20,20)     │ 多尺度融合，保存用于BiFPN
-
-输出给Neck的三个特征：
-- P3: 第4层，尺寸 (256, 80, 80)   - 适合检测小目标（如行人、交通标志）
-- P4: 第6层，尺寸 (512, 40, 40)   - 适合检测中等目标（如汽车、自行车）
-- P5: 第9层，尺寸 (1024, 20, 20)  - 适合检测大目标（如卡车、公交车）
-
---------------------------------------------------------------------------------
-2.2 Neck（颈部网络）- 原始PANet vs 改进的BiFPN
---------------------------------------------------------------------------------
-
-【原始YOLOv5的Neck：PANet（路径聚合网络）】
-
-PANet结构：
-┌─────────────────────────────────────────────────────────────────────┐
-│                                                                       │
-│   P5 (1024,20,20)                                                    │
-│      │                                                                │
-│      ▼ Conv1x1压缩通道                                                │
-│   (512,20,20)                                                         │
-│      │                                                                │
-│      ▼ Upsample×2 (上采样2倍)                                         │
-│   (512,40,40) ──────────────────┐                                    │
-│                                 │ Concat通道拼接                      │
-│   P4 (512,40,40) ──────────────┤                                    │
-│                                 ▼                                    │
-│                           C3特征融合                                  │
-│                           (512,40,40)                                │
-│                                 │                                     │
-│                                 ▼ Conv1x1压缩通道                     │
-│                           (256,40,40)                                 │
-│                                 │                                     │
-│                                 ▼ Upsample×2                          │
-│                           (256,80,80) ───────────────────┐           │
-│                                                          │ Concat     │
-│   P3 (256,80,80) ──────────────────────────────────────┤           │
-│                                                          ▼           │
-│                                                    C3特征融合          │
-│                                                    (256,80,80)        │  ← P3输出
-│                                                          │            │
-│                                                          ▼ Conv3x3    │
-│                                                    (256,40,40)        │
-│                                                          │            │
-│                           ┌──────────────────────────────┘ Concat   │
-│                           ▼                                           │
-│                      C3特征融合                                        │
-│                      (512,40,40)                                      │  ← P4输出
-│                           │                                           │
-│                           ▼ Conv3x3                                   │
-│                      (512,20,20)                                      │
-│                           │                                           │
-│           ┌───────────────┴───────────────┐ Concat                   │
-│           ▼                               ▼                           │
-│   P5原始(1024,20,20)           自底向上特征                         │
-│           │                               │                           │
-│           └───────────────┬───────────────┘                           │
-│                           ▼                                             │
-│                      C3特征融合                                         │
-│                      (1024,20,20)                                       │  ← P5输出
-│                                                                         │
-└─────────────────────────────────────────────────────────────────────┘
-
-PANet的问题：
-1. 只有一条自顶向下和一条自底向上的路径
-2. 特征拼接只是简单的Concatenation，没有考虑不同特征的重要性
-3. 对于小目标，从深层传递回来的语义信息可能已经丢失了细节
-
-【改进版的Neck：BiFPN（双向特征金字塔网络）】
-
-BiFPN的核心改进（参考EfficientDet论文）：
-1. 双向交叉连接：每个节点都接收来自多个方向的输入
-2. 可学习的权重融合：让模型自己学习不同特征的重要性
-3. 残差连接：保留原始特征信息
-
-在我们的配置文件 models/yolov5s-bifpn.yaml 中的实现：
-
-【第一阶段：自顶向下路径（Top-Down Pathway）】
-目的：将深层的语义信息传递到浅层
-
-层号 | 模块           | 输入来源               | 说明
------|----------------|------------------------|-----------------------------
-10   | Conv(512,1,1) | P5(第9层)             | 压缩P5通道，从1024→512
-11   | Upsample×2     | 第10层                | 上采样2倍，匹配P4尺寸
-12   | Concat         | 第11层 + P4(第6层)   | 拼接上采样的P5和原始P4
-13   | C3(512,False)  | 第12层                | 特征融合，输出P4_top_down
-
-14   | Conv(256,1,1)  | 第13层                | 压缩P4通道，从512→256
-15   | Upsample×2     | 第14层                | 上采样2倍，匹配P3尺寸
-16   | Concat         | 第15层 + P3(第4层)   | 拼接上采样的P4和原始P3
-17   | C3(256,False)  | 第16层                | 特征融合，输出P3_top_down ← 用于检测小目标
-
-【第二阶段：额外的自底向上路径（Bottom-Up Pathway）】
-目的：这是BiFPN的关键改进！原始PANet只有一次自底向上，
-     BiFPN在自顶向下之后又加了一次自底向上，形成双向流动
-
-层号 | 模块           | 输入来源                     | 说明
------|----------------|------------------------------|-----------------------------
-18   | Conv(256,3,2) | P3_top_down(第17层)         | 下采样P3，用stride=2的Conv
-19   | Concat         | 第18层 + 第13层 + 第14层   │ 三重拼接！
-     |                |                              │ - 第18层：下采样的P3_top_down
-     |                |                              │ - 第13层：P4_top_down
-     |                |                              │ - 第14层：压缩后的P4_top_down
-     |                |                              │ 这就是BiFPN的多输入节点！
-20   | C3(512,False)  | 第19层                      │ 特征融合，输出P4_bottom_up ← 用于检测中目标
-
-21   | Conv(512,3,2) | P4_bottom_up(第20层)        │ 下采样P4
-22   | Concat         | 第21层 + 第10层 + 第9层    │ 三重拼接！
-     |                |                              │ - 第21层：下采样的P4_bottom_up
-     |                |                              │ - 第10层：压缩后的P5
-     |                |                              │ - 第9层：原始P5
-23   | C3(1024,False) | 第22层                      │ 特征融合，输出P5_bottom_up ← 用于检测大目标
-
-【检测头】
-层号 | 模块           | 输入来源                     | 说明
------|----------------|------------------------------|-----------------------------
-24   | Detect         | P3(17) + P4(20) + P5(23)   │ 三个检测头，对应三个尺度
-
-【BiFPN的数据流可视化】
-
-           原始特征                   自顶向下路径                自底向上路径
-           (来自Backbone)             (Top-Down)                  (Bottom-Up)
-          
-   P5 (1024,20,20) ──────┐
-                           │
-                           ▼ Conv1x1(压缩通道)
-                    ┌───────────────┐
-                    │  (512,20,20)  │  ← 第10层
-                    └───────┬───────┘
-                            │
-                            ▼ Upsample×2 (上采样)
-                    ┌───────────────┐
-                    │  (512,40,40)  │  ← 第11层
-                    └───────┬───────┘
-                            │
-   P4 (512,40,40)  ────────┤ Concat (拼接)
-                            │
-                            ▼
-                    ┌───────────────┐
-                    │  C3融合       │  ← 第13层 P4_top_down
-                    │  (512,40,40)  │
-                    └───────┬───────┘
-                            │
-                            ▼ Conv1x1(压缩通道)
-                    ┌───────────────┐
-                    │  (256,40,40)  │  ← 第14层
-                    └───────┬───────┘
-                            │
-                            ▼ Upsample×2 (上采样)
-                    ┌───────────────┐
-                    │  (256,80,80)  │  ← 第15层
-                    └───────┬───────┘
-                            │
-   P3 (256,80,80)  ────────┤ Concat (拼接)
-                            │
-                            ▼
-                    ┌───────────────┐
-                    │  C3融合       │  ← 第17层 P3_top_down ═══╗
-                    │  (256,80,80)  │                          ║
-                    └───────────────┘                          ║
-                                                               ║
-                            │                                  ║
-                            ▼ Conv3x3(stride=2,下采样)        ║
-                    ┌───────────────┐                          ║
-                    │  (256,40,40)  │  ← 第18层              ║
-                    └───────┬───────┘                          ║
-                            │                                  ║
-         ┌──────────────────┼──────────────────┐ Concat      ║
-         │                  │                  │               ║
-         ▼                  ▼                  ▼               ║
-    (第18层)           (第13层)            (第14层)           ║
-   下采样P3          P4_top_down       压缩的P4_top_down      ║
-                            │                                  ║
-                            ▼                                  ║
-                    ┌───────────────┐                          ║
-                    │  C3融合       │  ← 第20层 P4_bottom_up ═╬═══╗
-                    │  (512,40,40)  │                          ║   ║
-                    └───────┬───────┘                          ║   ║
-                            │                                  ║   ║
-                            ▼ Conv3x3(stride=2,下采样)        ║   ║
-                    ┌───────────────┐                          ║   ║
-                    │  (512,20,20)  │  ← 第21层              ║   ║
-                    └───────┬───────┘                          ║   ║
-                            │                                  ║   ║
-         ┌──────────────────┼──────────────────┐ Concat      ║   ║
-         │                  │                  │               ║   ║
-         ▼                  ▼                  ▼               ║   ║
-    (第21层)           (第10层)            (第9层)            ║   ║
-   下采样P4          压缩的P5           原始P5               ║   ║
-                            │                                  ║   ║
-                            ▼                                  ║   ║
-                    ┌───────────────┐                          ║   ║
-                    │  C3融合       │  ← 第23层 P5_bottom_up ═╬═══╬═══╗
-                    │ (1024,20,20)  │                          ║   ║   ║
-                    └───────────────┘                          ║   ║   ║
-                                                               ║   ║   ║
-                            检测头                               ║   ║   ║
-                                                               ║   ║   ║
-                    ┌───────────────────────────────────────────╨───╨───╨───┐
-                    │                      Detect层                               │
-                    │  ┌──────────┐  ┌──────────┐  ┌──────────┐               │
-                    │  │ P3检测头 │  │ P4检测头 │  │ P5检测头 │               │
-                    │  │ (小目标) │  │ (中目标) │  │ (大目标) │               │
-                    │  └──────────┘  └──────────┘  └──────────┘               │
-                    └───────────────────────────────────────────────────────────┘
-
---------------------------------------------------------------------------------
-2.3 Head（检测头）
---------------------------------------------------------------------------------
-
-位置：models/yolo.py 中的 Detect 类
-
-【Detect层的结构】
-
-class Detect(nn.Module):
-    """YOLOv5检测头"""
-    
-    def __init__(self, nc=80, anchors=(), ch=(), inplace=True):
+class C3(nn.Module):
+    def __init__(self, c1, c2, n=1, shortcut=True, g=1, e=0.5):
         super().__init__()
-        self.nc = nc                    # 类别数，如COCO是80，KITTI是8
-        self.no = nc + 5                # 每个锚框的输出数：4(坐标) + 1(置信度) + nc(类别)
-        self.nl = len(anchors)          # 检测层数量，通常是3（P3, P4, P5）
-        self.na = len(anchors[0]) // 2  # 每层的锚框数，通常是3
-        
-        # 每个检测层的输出卷积
-        # 输入通道：ch = [256, 512, 1024] 对应P3, P4, P5
-        # 输出通道：no * na = (80+5) * 3 = 255 对于COCO
-        self.m = nn.ModuleList(nn.Conv2d(x, self.no * self.na, 1) for x in ch)
-    
+        c_ = int(c2 * e)  # hidden channels
+        self.cv1 = Conv(c1, c_, 1, 1)      # 1x1 卷积分支 1
+        self.cv2 = Conv(c1, c_, 1, 1)      # 1x1 卷积分支 2
+        self.cv3 = Conv(2 * c_, c2, 1)     # 最后的 1x1 卷积
+        self.m = nn.Sequential(*(Bottleneck(c_, c_, shortcut, g, e=1.0) for _ in range(n)))
+
     def forward(self, x):
-        """
-        前向传播
-        
-        输入 x: 三个特征图的列表 [P3, P4, P5]
-             P3: (batch, 256, 80, 80)
-             P4: (batch, 512, 40, 40)
-             P5: (batch, 1024, 20, 20)
-        
-        输出：训练时返回原始输出，推理时返回处理后的结果
-        """
-        z = []  # 推理输出
-        for i in range(self.nl):
-            # 应用1x1卷积得到输出
-            x[i] = self.m[i](x[i])
-            
-            # 重塑张量形状
-            # 从 (batch, no*na, H, W)
-            # 到   (batch, na, H, W, no)
-            bs, _, ny, nx = x[i].shape
-            x[i] = x[i].view(bs, self.na, self.no, ny, nx).permute(0, 1, 3, 4, 2).contiguous()
-            
-            if not self.training:  # 推理模式
-                # 生成网格和锚框
-                if self.dynamic or self.grid[i].shape[2:4] != x[i].shape[2:4]:
-                    self.grid[i], self.anchor_grid[i] = self._make_grid(nx, ny, i)
-                
-                # 解码预测
-                # 分离坐标、置信度、类别
-                xy, wh, conf = x[i].sigmoid().split((2, 2, self.nc + 1), 4)
-                
-                # 计算实际坐标
-                # xy = (sigmoid(xy) * 2 - 0.5 + grid) * stride
-                xy = (xy * 2 + self.grid[i]) * self.stride[i]
-                
-                # 计算实际宽高
-                # wh = (sigmoid(wh) * 2) ^ 2 * anchor
-                wh = (wh * 2) ** 2 * self.anchor_grid[i]
-                
-                # 拼接结果
-                y = torch.cat((xy, wh, conf), 4)
-                z.append(y.view(bs, self.na * nx * ny, self.no))
-        
-        return x if self.training else (torch.cat(z, 1), x)
+        return self.cv3(torch.cat((self.m(self.cv1(x)), self.cv2(x)), 1))
 
-【锚框解码过程详解】
+关键特性：
+- 将输入特征图分成两个分支
+- 一个分支经过多个 Bottleneck 残差块
+- 另一个分支直接经过 1x1 卷积
+- 最后将两个分支拼接后通过 1x1 卷积融合
+- 优势：减少计算量的同时保持梯度流动
 
-原始YOLOv5的预测解码（非常巧妙的设计）：
+2.2 核心组件：SPPF 模块
+-------------------------------------------------------------------------------
+文件位置：models/common.py:449-467
 
-对于每个锚框，网络预测的是：
-- tx, ty: 相对于网格左上角的偏移
-- tw, th: 相对于锚框宽高的比例
-- obj: 目标置信度
-- cls: 类别概率
+SPPF (Spatial Pyramid Pooling - Fast) 模块：
 
-解码公式：
-bx = 2 * σ(tx) - 0.5 + cx    # cx, cy是网格左上角坐标
-by = 2 * σ(ty) - 0.5 + cy
-bw = pw * (2 * σ(tw)) ^ 2     # pw, ph是锚框宽高
-bh = ph * (2 * σ(th)) ^ 2
+class SPPF(nn.Module):
+    def __init__(self, c1, c2, k=5):
+        super().__init__()
+        c_ = c1 // 2  # hidden channels
+        self.cv1 = Conv(c1, c_, 1, 1)
+        self.cv2 = Conv(c_ * 4, c2, 1, 1)
+        self.m = nn.MaxPool2d(kernel_size=k, stride=1, padding=k // 2)
 
-为什么这样设计？
-1. σ(tx) ∈ (0, 1)，所以 2*σ(tx)-0.5 ∈ (-0.5, 1.5)
-   这意味着预测的中心点限制在网格内部±0.5个网格
-   这样可以让每个锚框专注于预测自己网格内的目标
+    def forward(self, x):
+        x = self.cv1(x)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            y1 = self.m(x)           # 第一次池化
+            y2 = self.m(y1)          # 第二次池化
+            return self.cv2(torch.cat((x, y1, y2, self.m(y2)), 1))  # 拼接4个尺度
 
-2. (2*σ(tw))² ∈ (0, 4)
-   预测的宽高可以是锚框的0~4倍
-   有足够的灵活性，但又不会失控
+关键特性：
+- 使用串行的 MaxPool2d 操作实现多尺度特征
+- 相比原始 SPP，SPPF 更快
+- 输出包含 4 个不同感受野的特征：原始、5x5、9x9、13x13
+- 增强模型对多尺度目标的检测能力
 
-3. 所有操作都是可导的，便于反向传播
+2.3 Backbone 完整结构
+-------------------------------------------------------------------------------
+文件位置：models/yolov5s-bifpn.yaml
 
-================================================================================
-3. BiFPN特征融合深度解析
+backbone:
+  # [from, number, module, args]
+  [[-1, 1, Conv, [64, 6, 2, 2]],  # 0-P1/2: 64通道，步长2，尺寸减半
+   [-1, 1, Conv, [128, 3, 2]],  # 1-P2/4: 128通道，步长2，尺寸减半
+   [-1, 3, C3, [128]],            # 2: 3个C3块，128通道
+   [-1, 1, Conv, [256, 3, 2]],  # 3-P3/8: 256通道，步长2，尺寸减半
+   [-1, 6, C3, [256]],            # 4 - 用于BiFPN的P3特征 (小目标)
+   [-1, 1, Conv, [512, 3, 2]],  # 5-P4/16: 512通道，步长2，尺寸减半
+   [-1, 9, C3, [512]],            # 6 - 用于BiFPN的P4特征 (中目标)
+   [-1, 1, Conv, [1024, 3, 2]], # 7-P5/32: 1024通道，步长2，尺寸减半
+   [-1, 3, C3, [1024]],           # 8
+   [-1, 1, SPPF, [1024, 5]],     # 9 - 用于BiFPN的P5特征 (大目标)
+  ]
+
+各层输出的特征图尺寸（以输入640x640为例）：
+- P3: 80x80 (步长8) - 用于检测小目标
+- P4: 40x40 (步长16) - 用于检测中目标
+- P5: 20x20 (步长32) - 用于检测大目标
+
+三、Neck 颈部网络 - 从 PANet 到 BiFPN 的改进
 ================================================================================
 
-位置：models/bifpn.py（完整的BiFPN实现）
+3.1 原始 PANet 结构
+-------------------------------------------------------------------------------
+原始 YOLOv5 使用 PANet (Path Aggregation Network) 作为 Neck：
 
-注意：在当前配置中，我们使用的是简化版的BiFPN（通过组合现有模块），
-但 models/bifpn.py 中包含了完整的、可学习权重的BiFPN实现。
+结构特点：
+1. 自顶向下路径（Top-Down）：
+   - 高层特征 (P5) 上采样后与低层特征 (P4) 融合
+   - 融合后的特征继续上采样与 P3 融合
+   
+2. 自底向上路径（Bottom-Up）：
+   - 低层特征 (P3) 下采样后与高层特征 (P4) 融合
+   - 融合后的特征继续下采样与 P5 融合
 
---------------------------------------------------------------------------------
-3.1 BiFPN的核心思想
---------------------------------------------------------------------------------
+局限：
+- 只进行一轮双向融合
+- 特征融合时简单拼接或相加，没有学习权重
+- 对小目标的信息传递不够充分
 
-来自论文《EfficientDet: Scalable and Efficient Object Detection》
+3.2 改进的 BiFPN 结构
+-------------------------------------------------------------------------------
+文件位置：models/bifpn.py
 
-传统的特征金字塔网络（FPN）：
-- 只有一条自顶向下的路径
-- 信息只能从深层流向浅层
-- 浅层的细节信息无法有效传递到深层
+BiFPN (Bidirectional Feature Pyramid Network) 的核心改进：
 
-路径聚合网络（PANet）：
-- 在FPN基础上增加了一条自底向上的路径
-- 信息可以双向流动
-- 但仍然是简单的拼接，没有考虑特征的重要性
-
-双向特征金字塔网络（BiFPN）：
-- 双向交叉连接，每个节点接收多个方向的输入
-- 可学习的权重融合，让模型自动学习不同特征的重要性
-- 单跳连接（如P5→P5），保留原始特征
-- 可以堆叠多个BiFPN层，形成更深的特征融合
-
---------------------------------------------------------------------------------
-3.2 代码实现详细解读（models/bifpn.py）
---------------------------------------------------------------------------------
-
-【核心组件1：BiFPN_Weighted_Fusion（可学习的权重融合）】
-
-这是BiFPN最重要的创新！
+1. 加权特征融合（关键创新）
+   文件位置：models/bifpn.py:93-132
 
 class BiFPN_Weighted_Fusion(nn.Module):
-    """
-    加权特征融合模块
-    
-    传统方法：直接相加或拼接
-        output = input1 + input2 + input3  (简单相加)
-        output = concat([input1, input2, input3], dim=1)  (拼接)
-    
-    BiFPN方法：可学习权重的加权和
-        output = (w1*input1 + w2*input2 + w3*input3) / (w1+w2+w3 + eps)
-    
-    其中w1, w2, w3是可学习的参数！
-    """
-    
     def __init__(self, num_inputs, epsilon=1e-4):
         super().__init__()
         self.epsilon = epsilon
-        # 初始化权重为1，让所有输入初始时同等重要
-        self.w = nn.Parameter(torch.ones(num_inputs, dtype=torch.float32), 
-                              requires_grad=True)
-    
+        self.w = nn.Parameter(torch.ones(num_inputs, dtype=torch.float32), requires_grad=True)
+
     def forward(self, inputs):
-        # 应用ReLU确保权重非负（不能有负权重）
+        # Apply ReLU to weights to ensure non-negativity
         w = F.relu(self.w)
         
-        # 归一化权重，使总和接近1
+        # Normalize weights
         w_normalized = w / (torch.sum(w, dim=0) + self.epsilon)
         
-        # 加权求和
+        # Weighted sum
         output = 0
         for i, input_tensor in enumerate(inputs):
             output += w_normalized[i] * input_tensor
         
         return output
 
-为什么这很重要？
-1. 不同层级的特征对不同目标的重要性不同
-   - 检测小目标时，P3（浅层）特征更重要
-   - 检测大目标时，P5（深层）特征更重要
-2. 让模型自己学习如何权衡，而不是人为设定
-3. 这是一种"软注意力"机制
+融合公式：
+O = Σ(w_i * I_i) / (Σ(w_i) + ε)
 
-【核心组件2：BiFPN_Layer（单层BiFPN）】
+其中：
+- w_i 是可学习的权重参数
+- I_i 是输入特征图
+- ε 是防止除零的小值（1e-4）
+
+优势：
+- 模型可以自动学习不同尺度特征的重要性
+- 小目标特征可以获得更高权重
+- 相比简单相加，更加灵活有效
+
+2. 双向特征融合层
+   文件位置：models/bifpn.py:135-250
 
 class BiFPN_Layer(nn.Module):
-    """
-    单层BiFPN，包含双向路径和加权融合
-    
-    输入：三个特征图 [P3, P4, P5]
-    输出：融合后的三个特征图
-    
-    数据流：
-    P5 ──────┐
-             ▼ (自顶向下)
-    P4 ──► 融合 ──► P4_top_down
-             ▼ (自顶向下)
-    P3 ──► 融合 ──► P3_top_down ──┐
-                                   ▼ (自底向上)
-                              融合 ──► P4_bottom_up
-                                   ▼ (自底向上)
-                              融合 ──► P5_bottom_up
-    """
-    
     def __init__(self, channels, num_levels=3):
         super().__init__()
         self.channels = channels
         self.num_levels = num_levels
-        
-        # ========== 自顶向下路径 ==========
-        # 上采样层：用于将深层特征上采样到浅层尺寸
+
+        # Top-down pathway (from P5 to P3)
         self.top_down_upsample = nn.ModuleList()
-        # 融合后的卷积：用于特征提取
         self.top_down_conv = nn.ModuleList()
-        # 加权融合：每层有两个输入（当前层 + 上采样的高层）
         self.top_down_fusion = nn.ModuleList()
-        
+
         for i in range(num_levels - 1, 0, -1):
-            # 上采样：Conv1x1 + BatchNorm + Upsample
-            self.top_down_upsample.append(nn.Sequential(
-                nn.Conv2d(channels, channels, 1, bias=False),
-                nn.BatchNorm2d(channels),
-                nn.Upsample(scale_factor=2, mode="nearest"),
-            ))
-            # 融合后的3x3卷积
-            self.top_down_conv.append(nn.Sequential(
-                nn.Conv2d(channels, channels, 3, padding=1, bias=False),
-                nn.BatchNorm2d(channels),
-                nn.SiLU(),
-            ))
-            # 两个输入的加权融合
+            # Upsample from higher level (e.g., P5 to P4)
+            self.top_down_upsample.append(
+                nn.Sequential(
+                    nn.Conv2d(channels, channels, 1, bias=False),
+                    nn.BatchNorm2d(channels),
+                    nn.Upsample(scale_factor=2, mode="nearest"),
+                )
+            )
+            # Convolution after fusion
+            self.top_down_conv.append(
+                nn.Sequential(
+                    nn.Conv2d(channels, channels, 3, padding=1, bias=False),
+                    nn.BatchNorm2d(channels),
+                    nn.SiLU(),
+                )
+            )
+            # Weighted fusion (2 inputs: current level and upsampled higher level)
             self.top_down_fusion.append(BiFPN_Weighted_Fusion(num_inputs=2))
-        
-        # ========== 自底向上路径 ==========
-        # 下采样层：用于将浅层特征下采样到深层尺寸
+
+        # Bottom-up pathway (from P3 to P5)
         self.bottom_up_downsample = nn.ModuleList()
-        # 融合后的卷积
         self.bottom_up_conv = nn.ModuleList()
-        # 加权融合：每层有三个输入！
-        # - 原始输入特征（残差连接）
-        # - 自顶向下路径的结果
-        # - 下采样的低层特征
         self.bottom_up_fusion = nn.ModuleList()
-        
+
         for i in range(num_levels - 1):
-            # 下采样：使用stride=2的3x3卷积
-            self.bottom_up_downsample.append(nn.Sequential(
-                nn.Conv2d(channels, channels, 3, stride=2, padding=1, bias=False),
-                nn.BatchNorm2d(channels),
-                nn.SiLU(),
-            ))
-            # 融合后的3x3卷积
-            self.bottom_up_conv.append(nn.Sequential(
-                nn.Conv2d(channels, channels, 3, padding=1, bias=False),
-                nn.BatchNorm2d(channels),
-                nn.SiLU(),
-            ))
-            # 三个输入的加权融合！这是BiFPN的关键
+            # Downsample from lower level (e.g., P3 to P4)
+            self.bottom_up_downsample.append(
+                nn.Sequential(
+                    nn.Conv2d(channels, channels, 3, stride=2, padding=1, bias=False),
+                    nn.BatchNorm2d(channels),
+                    nn.SiLU(),
+                )
+            )
+            # Convolution after fusion
+            self.bottom_up_conv.append(
+                nn.Sequential(
+                    nn.Conv2d(channels, channels, 3, padding=1, bias=False),
+                    nn.BatchNorm2d(channels),
+                    nn.SiLU(),
+                )
+            )
+            # Weighted fusion (3 inputs: original, top-down result, and downsampled lower level)
             self.bottom_up_fusion.append(BiFPN_Weighted_Fusion(num_inputs=3))
-    
+
     def forward(self, inputs):
         P3, P4, P5 = inputs
+
+        # ===== Top-down pathway =====
+        td_P5 = P5
         
-        # ========== 第一阶段：自顶向下 ==========
-        td_P5 = P5  # 最高层直接使用
-        
-        # P5 → P4
-        td_P5_upsampled = self.top_down_upsample[0](td_P5)  # 上采样
-        # 加权融合：[原始P4, 上采样的P5]
+        # P5 -> P4
+        td_P5_upsampled = self.top_down_upsample[0](td_P5)
         td_P4 = self.top_down_fusion[0]([P4, td_P5_upsampled])
         td_P4 = self.top_down_conv[0](td_P4)
         
-        # P4 → P3
-        td_P4_upsampled = self.top_down_upsample[1](td_P4)  # 上采样
-        # 加权融合：[原始P3, 上采样的P4]
+        # P4 -> P3
+        td_P4_upsampled = self.top_down_upsample[1](td_P4)
         td_P3 = self.top_down_fusion[1]([P3, td_P4_upsampled])
         td_P3 = self.top_down_conv[1](td_P3)
-        
-        # ========== 第二阶段：自底向上 ==========
+
+        # ===== Bottom-up pathway =====
         bu_P3 = td_P3
         
-        # P3 → P4
-        bu_P3_downsampled = self.bottom_up_downsample[0](bu_P3)  # 下采样
-        # 加权融合：[原始P4, 自顶向下的P4, 下采样的P3]
-        # 注意：这里有三个输入！这是BiFPN的多输入节点
+        # P3 -> P4 (融合3个输入：原始P4、自顶向下的td_P4、下采样的bu_P3)
+        bu_P3_downsampled = self.bottom_up_downsample[0](bu_P3)
         bu_P4 = self.bottom_up_fusion[0]([P4, td_P4, bu_P3_downsampled])
         bu_P4 = self.bottom_up_conv[0](bu_P4)
         
-        # P4 → P5
-        bu_P4_downsampled = self.bottom_up_downsample[1](bu_P4)  # 下采样
-        # 加权融合：[原始P5, 自顶向下的P5, 下采样的P4]
+        # P4 -> P5 (融合3个输入：原始P5、自顶向下的td_P5、下采样的bu_P4)
+        bu_P4_downsampled = self.bottom_up_downsample[1](bu_P4)
         bu_P5 = self.bottom_up_fusion[1]([P5, td_P5, bu_P4_downsampled])
         bu_P5 = self.bottom_up_conv[1](bu_P5)
-        
+
         return [bu_P3, bu_P4, bu_P5]
 
-【核心组件3：BiFPN（完整的BiFPN模块）】
+关键改进点：
+
+(1) 多轮双向融合
+- BiFPN 可以堆叠多层（默认2层）
+- 每一层都进行完整的自顶向下和自底向上融合
+- 相比 PANet 的单轮融合，信息传递更充分
+
+(2) 多输入融合
+- 自顶向下路径：融合 2 个输入（当前层 + 上采样的高层）
+- 自底向上路径：融合 3 个输入（原始 + 自顶向下结果 + 下采样的低层）
+- 更多的输入意味着更丰富的特征信息
+
+(3) 残差连接思想
+- 每个节点都保留了原始输入（原始特征）
+- 与 PANet 不同，BiFPN 在自底向上路径中也使用原始输入
+- 这种设计类似残差网络，有助于梯度流动
+
+3.3 完整 BiFPN 模块
+-------------------------------------------------------------------------------
+文件位置：models/bifpn.py:253-317
 
 class BiFPN(nn.Module):
-    """
-    完整的BiFPN模块，包含：
-    1. 初始投影层：将不同通道数的特征图映射到相同通道
-    2. 多层BiFPN_Layer：迭代进行特征融合
-    """
-    
     def __init__(self, in_channels, out_channels=256, num_layers=2, num_levels=3):
-        """
-        参数：
-            in_channels: 输入通道列表，如 [256, 512, 1024]
-            out_channels: 输出通道数，所有层使用相同通道
-            num_layers: BiFPN层的数量，可以堆叠多层
-            num_levels: 特征层级数，通常是3（P3, P4, P5）
-        """
         super().__init__()
         self.out_channels = out_channels
         self.num_layers = num_layers
         self.num_levels = num_levels
-        
-        # 初始投影层：将不同通道映射到out_channels
-        # P3: 256 → 256
-        # P4: 512 → 256
-        # P5: 1024 → 256
+
+        # Initial projection layers to convert input features to common channels
         self.projections = nn.ModuleList()
         for in_ch in in_channels:
-            self.projections.append(nn.Sequential(
-                nn.Conv2d(in_ch, out_channels, 1, bias=False),
-                nn.BatchNorm2d(out_channels),
-                nn.SiLU(),
-            ))
-        
-        # 多层BiFPN
+            self.projections.append(
+                nn.Sequential(
+                    nn.Conv2d(in_ch, out_channels, 1, bias=False),
+                    nn.BatchNorm2d(out_channels),
+                    nn.SiLU(),
+                )
+            )
+
+        # BiFPN layers
         self.bifpn_layers = nn.ModuleList()
         for _ in range(num_layers):
-            self.bifpn_layers.append(BiFPN_Layer(channels=out_channels, 
-                                                  num_levels=num_levels))
-    
+            self.bifpn_layers.append(BiFPN_Layer(channels=out_channels, num_levels=num_levels))
+
     def forward(self, inputs):
-        # 首先投影到统一通道
+        # Project all inputs to common channel dimension
         projected = []
         for i, projection in enumerate(self.projections):
             projected.append(projection(inputs[i]))
-        
-        # 逐层应用BiFPN
+
+        # Apply BiFPN layers
         features = projected
         for bifpn_layer in self.bifpn_layers:
             features = bifpn_layer(features)
-        
+
         return features
 
---------------------------------------------------------------------------------
-3.3 BiFPN与PANet的对比
---------------------------------------------------------------------------------
+完整流程：
+1. 投影层：将不同通道数的输入特征（P3:256, P4:512, P5:1024）统一到256通道
+2. 多层 BiFPN：堆叠2层 BiFPN_Layer 进行迭代特征融合
+3. 输出增强后的多尺度特征
 
-特性                | 原始PANet               | 改进的BiFPN
----------------------|-------------------------|-------------------------
-信息流向             | 一次自顶向下 + 一次自底向上 | 双向交叉连接
-特征融合方式         | 简单拼接(Concat)       | 可学习权重的加权融合
-权重学习             | 无                      | 有，自动学习特征重要性
-残差连接             | 无                      | 有，保留原始特征
-适合小目标检测       | 一般                    | 更好（多路径信息流动）
-参数数量             | 较少                    | 稍多（但性能提升更大）
+3.4 改进的模型配置
+-------------------------------------------------------------------------------
+文件位置：models/yolov5s-bifpn.yaml
 
+# 改进的 Neck (Head 部分)
+head:
+  # ===== Top-down pathway (自顶向下) =====
+  [-1, 1, Conv, [512, 1, 1]],          # 10: P5 通道压缩
+  [-1, 1, nn.Upsample, [None, 2, 'nearest']],  # 11: P5上采样
+  [[-1, 6], 1, Concat, [1]],           # 12: 与P4拼接
+  [-1, 3, C3, [512, False]],           # 13: 特征融合 (P4_top_down)
+  
+  [-1, 1, Conv, [256, 1, 1]],          # 14: P4 通道压缩
+  [-1, 1, nn.Upsample, [None, 2, 'nearest']],  # 15: P4上采样
+  [[-1, 4], 1, Concat, [1]],           # 16: 与P3拼接
+  [-1, 3, C3, [256, False]],           # 17: 特征融合 (P3_top_down)
+  
+  # ===== Bottom-up pathway (自底向上) - BiFPN 的关键改进 =====
+  # 这部分是原始 PANet 没有的额外连接
+  
+  [-1, 1, Conv, [256, 3, 2]],          # 18: P3下采样
+  [[-1, 13, 14], 1, Concat, [1]],      # 19: 与 P4_top_down + 原始P4 拼接
+  [-1, 3, C3, [512, False]],           # 20: 特征融合 (P4_bottom_up)
+  
+  [-1, 1, Conv, [512, 3, 2]],          # 21: P4下采样
+  [[-1, 10, 9], 1, Concat, [1]],       # 22: 与 P5_top_down + 原始P5 拼接
+  [-1, 3, C3, [1024, False]],          # 23: 特征融合 (P5_bottom_up)
+  
+  # ===== Detection Head =====
+  [[17, 20, 23], 1, Detect, [nc, anchors]],  # 使用增强后的特征
+
+与原始 PANet 的区别：
+1. 原始只进行一轮双向融合
+2. 改进版在自底向上路径中融合了更多输入（原始特征 + 自顶向下结果）
+3. 这种设计更接近 BiFPN 的思想
+
+四、损失函数 - 从 GIoU 到 CIoU 的改进
 ================================================================================
-4. CIoU损失函数详解
-================================================================================
 
-位置：utils/loss.py 中的 bbox_iou 函数
+4.1 IoU 系列损失函数对比
+-------------------------------------------------------------------------------
 
---------------------------------------------------------------------------------
-4.1 IoU家族的发展历程
---------------------------------------------------------------------------------
+(1) IoU (Intersection over Union)
+公式：IoU = |A ∩ B| / |A ∪ B|
+局限：
+- 当两个框不重叠时，IoU = 0，无法反映距离
+- 相同 IoU 可能对应不同的对齐程度
 
-IoU（Intersection over Union）是目标检测中最基本的度量：
+(2) GIoU (Generalized IoU)
+公式：GIoU = IoU - |C - (A ∪ B)| / |C|
+其中 C 是包含 A 和 B 的最小包围盒
+优势：
+- 解决了不重叠时梯度为零的问题
+- 考虑了包围盒的对齐程度
+局限：
+- 当一个框完全包含另一个框时，GIoU = IoU，无法区分包含关系
 
-IoU = 交集面积 / 并集面积
-
-但IoU作为损失函数有问题：
-1. 当两个框不重叠时，IoU=0，无法反映距离远近
-2. 相同IoU值的情况下，对齐方式可能不同
-
-于是发展出了一系列改进：
-
-【IoU → GIoU → DIoU → CIoU】
-
-1. IoU损失：
-   L_IoU = 1 - IoU
-   
-   问题：不重叠时梯度为0，无法优化
-
-2. GIoU（Generalized IoU）损失：
-   GIoU = IoU - (C - A∪B) / C
-   其中C是最小包围框
-   
-   L_GIoU = 1 - GIoU
-   
-   改进：不重叠时也能提供梯度
-   问题：只考虑了面积，没有考虑位置和形状
-
-3. DIoU（Distance IoU）损失：
-   DIoU = IoU - ρ²(b, b^gt) / c²
-   其中ρ是中心点距离，c是最小包围框的对角线
-   
-   L_DIoU = 1 - DIoU
-   
-   改进：同时考虑重叠面积和中心点距离
-   问题：没有考虑宽高比
-
-4. CIoU（Complete IoU）损失：
-   CIoU = IoU - ρ²(b, b^gt)/c² - αv
-   
-   其中：
-   - α = v / (1 - IoU + v)  是平衡因子
-   - v = (4/π²) * (arctan(w^gt/h^gt) - arctan(w/h))²  是宽高比的差异
-   
-   L_CIoU = 1 - CIoU
-   
-   改进：同时考虑
-   - 重叠面积（IoU）
-   - 中心点距离（ρ）
-   - 宽高比（v）
-
---------------------------------------------------------------------------------
-4.2 CIoU的数学原理
---------------------------------------------------------------------------------
-
-CIoU的完整公式：
-
-CIoU = IoU - (ρ²(b, b^gt) / c²) - (α * v)
-
+(3) DIoU (Distance IoU)
+公式：DIoU = IoU - ρ²(b, b^gt) / c²
 其中：
+- ρ 是两个框中心点的欧氏距离
+- c 是包含两个框的最小包围盒的对角线长度
+优势：
+- 直接最小化中心点距离
+- 收敛速度比 GIoU 更快
 
-1. IoU：交并比
-        ┌─────────────────┐
-        │  ┌───────────┐  │
-        │  │  交集     │  │
-        │  │ ┌─────┐  │  │
-        │  │ │     │  │  │
-        │  │ └─────┘  │  │
-        │  └───────────┘  │
-        └─────────────────┘
-   
-   IoU = 交集面积 / 并集面积
+(4) CIoU (Complete IoU) - 我们使用的改进版
+公式：CIoU = IoU - ρ²(b, b^gt) / c² - αv
+其中：
+- v = (4/π²) * (arctan(w^gt/h^gt) - arctan(w/h))²
+- α = v / (1 - IoU + v)
 
-2. ρ²(b, b^gt)：两个框中心点的欧氏距离平方
-   
-        预测框中心点 ●──────ρ──────● 真实框中心点
+CIoU 考虑了三个几何因素：
+1. 重叠面积 (IoU)
+2. 中心点距离 (ρ²/c²)
+3. 宽高比一致性 (αv)
 
-3. c²：最小包围框的对角线长度平方
-   
-   ┌─────────────────────────────┐
-   │                             │
-   │      ┌──────┐               │
-   │      │      │               │
-   │      └──────┘               │
-   │                  ┌────────┐ │
-   │                  │        │ │
-   │                  └────────┘ │
-   └─────────────────────────────┘
-                  ↑
-            最小包围框，对角线为c
-
-4. α和v：宽高比的惩罚项
-   
-   v = (4/π²) * (arctan(w_gt/h_gt) - arctan(w/h))²
-   
-   这个项衡量的是：
-   - 真实框的宽高比：arctan(w_gt/h_gt)
-   - 预测框的宽高比：arctan(w/h)
-   - 差异越大，v越大
-   
-   α = v / (1 - IoU + v)
-   
-   α是自适应平衡因子：
-   - 当IoU很大时（接近收敛），α增大，更关注宽高比
-   - 当IoU很小时（远离收敛），α减小，更关注重叠和位置
-
---------------------------------------------------------------------------------
-4.3 代码实现详解
---------------------------------------------------------------------------------
+4.2 代码实现
+-------------------------------------------------------------------------------
+文件位置：utils/loss.py
 
 def bbox_iou(box1, box2, x1y1x2y2=True, GIoU=False, DIoU=False, CIoU=False, eps=1e-7):
-    """
-    计算IoU及其变种
-    
-    参数：
-        box1: 第一个框
-        box2: 第二个框
-        x1y1x2y2: 框的格式是否为左上角+右下角
-        GIoU: 是否计算GIoU
-        DIoU: 是否计算DIoU
-        CIoU: 是否计算CIoU（我们使用的）
-        eps: 防止除零的小值
-    """
-    
-    # ========== 第一步：获取框的坐标 ==========
-    if x1y1x2y2:  # 格式：x1, y1, x2, y2
+    # Get the coordinates of bounding boxes
+    if x1y1x2y2:  # x1, y1, x2, y2 = box1
         b1_x1, b1_y1, b1_x2, b1_y2 = box1[:, 0], box1[:, 1], box1[:, 2], box1[:, 3]
         b2_x1, b2_y1, b2_x2, b2_y2 = box2[:, 0], box2[:, 1], box2[:, 2], box2[:, 3]
-    else:  # 格式：cx, cy, w, h（中心点+宽高）
-        # 转换为x1, y1, x2, y2
+    else:  # transform from xywh to xyxy
         b1_x1, b1_x2 = box1[:, 0] - box1[:, 2] / 2, box1[:, 0] + box1[:, 2] / 2
         b1_y1, b1_y2 = box1[:, 1] - box1[:, 3] / 2, box1[:, 1] + box1[:, 3] / 2
         b2_x1, b2_x2 = box2[:, 0] - box2[:, 2] / 2, box2[:, 0] + box2[:, 2] / 2
         b2_y1, b2_y2 = box2[:, 1] - box2[:, 3] / 2, box2[:, 1] + box2[:, 3] / 2
-    
-    # ========== 第二步：计算交集面积 ==========
-    # 交集的左上角：两个框左上角的较大值
-    inter_rect_x1 = torch.max(b1_x1, b2_x1)
-    inter_rect_y1 = torch.max(b1_y1, b2_y1)
-    # 交集的右下角：两个框右下角的较小值
-    inter_rect_x2 = torch.min(b1_x2, b2_x2)
-    inter_rect_y2 = torch.min(b1_y2, b2_y2)
-    
-    # 交集面积 = max(0, 宽度) * max(0, 高度)
-    # clamp(0)确保不重叠时面积为0
-    inter_area = (inter_rect_x2 - inter_rect_x1).clamp(0) * \
-                 (inter_rect_y2 - inter_rect_y1).clamp(0)
-    
-    # ========== 第三步：计算并集面积 ==========
-    # 框1面积
-    b1_area = (b1_x2 - b1_x1) * (b1_y2 - b1_y1)
-    # 框2面积
-    b2_area = (b2_x2 - b2_x1) * (b2_y2 - b2_y1)
-    # 并集面积 = 框1面积 + 框2面积 - 交集面积
-    union_area = b1_area + b2_area - inter_area + eps
-    
-    # ========== 第四步：计算IoU ==========
-    iou = inter_area / union_area
-    
-    # ========== 第五步：计算高级IoU（GIoU/DIoU/CIoU） ==========
+
+    # Intersection area
+    inter = (torch.min(b1_x2, b2_x2) - torch.max(b1_x1, b2_x1)).clamp(0) * \
+            (torch.min(b1_y2, b2_y2) - torch.max(b1_y1, b2_y1)).clamp(0)
+
+    # Union Area
+    w1, h1 = b1_x2 - b1_x1, b1_y2 - b1_y1 + eps
+    w2, h2 = b2_x2 - b2_x1, b2_y2 - b2_y1 + eps
+    union = w1 * h1 + w2 * h2 - inter + eps
+
+    iou = inter / union
+
     if GIoU or DIoU or CIoU:
-        # 计算最小包围框（Convex Hull）
-        # 左上角：两个框左上角的较小值
-        cw = torch.max(b1_x2, b2_x2) - torch.min(b1_x1, b2_x1)
-        # 右下角：两个框右下角的较大值
-        ch = torch.max(b1_y2, b2_y2) - torch.min(b1_y1, b2_y1)
+        cw = torch.max(b1_x2, b2_x2) - torch.min(b1_x1, b2_x1)  # convex width
+        ch = torch.max(b1_y2, b2_y2) - torch.min(b1_y1, b2_y1)  # convex height
         
-        if CIoU or DIoU:
-            # ========== DIoU 和 CIoU 共享的计算 ==========
-            
-            # c²: 最小包围框的对角线长度平方
-            c2 = cw ** 2 + ch ** 2 + eps
-            
-            # ρ²: 两个框中心点的欧氏距离平方
-            # 中心点坐标
-            rho2 = ((b2_x1 + b2_x2 - b1_x1 - b1_x2) ** 2 + 
-                    (b2_y1 + b2_y2 - b1_y1 - b1_y2) ** 2) / 4
+        if CIoU or DIoU:  # Distance or Complete IoU
+            c2 = cw ** 2 + ch ** 2 + eps  # convex diagonal squared
+            rho2 = ((b2_x1 + b2_x2 - b1_x1 - b1_x2) ** 2 +
+                    (b2_y1 + b2_y2 - b1_y1 - b1_y2) ** 2) / 4  # center distance squared
             
             if DIoU:
-                # DIoU = IoU - ρ²/c²
-                return iou - rho2 / c2
-            
+                return iou - rho2 / c2  # DIoU
             elif CIoU:
-                # ========== CIoU 特有的计算 ==========
-                
-                # v: 宽高比的差异
-                # v = (4/π²) * (arctan(w_gt/h_gt) - arctan(w/h))²
-                
-                # 先计算宽高
-                w1 = b1_x2 - b1_x1
-                h1 = b1_y2 - b1_y1 + eps
-                w2 = b2_x2 - b2_x1
-                h2 = b2_y2 - b2_y1 + eps
-                
-                # 计算宽高比的差异
-                v = (4 / math.pi ** 2) * \
-                    torch.pow(torch.atan(w2 / h2) - torch.atan(w1 / h1), 2)
-                
-                # α: 自适应平衡因子
-                # α = v / (1 - IoU + v)
-                # 使用with torch.no_grad()是因为α不参与梯度计算
+                v = (4 / math.pi ** 2) * torch.pow(torch.atan(w2 / h2) - torch.atan(w1 / h1), 2)
                 with torch.no_grad():
                     alpha = v / (v - iou + (1 + eps))
-                
-                # CIoU = IoU - ρ²/c² - α*v
-                return iou - (rho2 / c2 + v * alpha)
-        
+                return iou - (rho2 / c2 + v * alpha)  # CIoU (核心改进)
         else:  # GIoU
-            # 计算最小包围框面积
-            c_area = cw * ch + eps
-            # GIoU = IoU - (C - A∪B) / C
-            return iou - (c_area - union_area) / c_area
-    
+            c_area = cw * ch + eps  # convex area
+            return iou - (c_area - union) / c_area  # GIoU
     else:
-        # 普通IoU
-        return iou
+        return iou  # IoU
 
-【在训练中如何使用CIoU】
+4.3 CIoU 关键改进点解析
+-------------------------------------------------------------------------------
 
-在ComputeLoss类中：
+(1) 中心点距离惩罚项
+rho2 / c2：
+- rho2 是预测框与真实框中心点的距离平方
+- c2 是包含两个框的最小包围盒的对角线平方
+- 直接惩罚中心点之间的距离，加速收敛
+
+(2) 宽高比一致性惩罚项
+v * alpha：
+- v 衡量两个框宽高比的差异
+- alpha 是动态权重，当 IoU 较小时，alpha 较小，更关注距离；
+  当 IoU 较大时，alpha 增大，更关注宽高比
+
+(3) 为什么 CIoU 更好？
+
+场景对比：
+
+场景1：预测框与真实框有偏移但大小相似
+- GIoU：只考虑包围盒，可能收敛慢
+- CIoU：直接惩罚中心点距离，快速对齐
+
+场景2：预测框完全包含真实框
+- GIoU：GIoU = IoU，无法区分不同的包含位置
+- CIoU：考虑中心点距离和宽高比，可以区分
+
+场景3：预测框宽高比与真实框差异大
+- GIoU：无法区分宽高比差异
+- CIoU：额外的宽高比惩罚项，强制形状匹配
+
+在训练中的表现：
+- CIoU 收敛速度更快
+- 定位精度更高
+- 对小目标的位置回归更准确
+
+五、训练流程与模块集成
+================================================================================
+
+5.1 完整训练流程
+-------------------------------------------------------------------------------
+文件位置：train.py
+
+训练流程：
+1. 数据加载和预处理
+   - 使用 DataLoader 加载 KITTI 或自定义数据集
+   - 应用数据增强：Mosaic、随机仿射、HSV 增强等
+
+2. 模型构建
+   - 根据 yaml 配置构建 Backbone + Neck + Head
+   - Neck 使用改进的 BiFPN 结构
+
+3. 损失计算
+   - 使用 ComputeLoss 类
+   - 边界框回归使用 CIoU Loss
+   - 包含：objectness loss + classification loss + localization loss
+
+4. 优化器与学习率调度
+   - 支持 SGD、Adam、AdamW
+   - 学习率调度：余弦退火或线性衰减
+
+5. 模型保存与验证
+   - 定期保存检查点
+   - 使用 val.py 验证 mAP 指标
+
+5.2 损失函数集成
+-------------------------------------------------------------------------------
+文件位置：utils/loss.py:186-229
 
 class ComputeLoss:
     def __call__(self, p, targets):
-        # ... 前面的代码 ...
+        lcls = torch.zeros(1, device=self.device)  # class loss
+        lbox = torch.zeros(1, device=self.device)  # box loss
+        lobj = torch.zeros(1, device=self.device)  # object loss
+        tcls, tbox, indices, anchors = self.build_targets(p, targets)
+
+        # Losses
+        for i, pi in enumerate(p):
+            # ... 目标匹配 ...
+            
+            if n:
+                # Regression - 使用 CIoU loss
+                pxy = pxy.sigmoid() * 2 - 0.5
+                pwh = (pwh.sigmoid() * 2) ** 2 * anchors[i]
+                pbox = torch.cat((pxy, pwh), 1)
+                
+                # 使用 CIoU 替代 GIoU
+                iou = bbox_iou(pbox, tbox[i], CIoU=True).squeeze()
+                lbox += (1.0 - iou).mean()  # CIoU loss
+
+        # ... 其他损失计算 ...
         
-        for i, pi in enumerate(p):  # 遍历每个检测层
-            # ...
-            
-            # 计算边界框
-            pxy = pxy.sigmoid() * 2 - 0.5  # 中心点偏移
-            pwh = (pwh.sigmoid() * 2) ** 2 * anchors[i]  # 宽高
-            pbox = torch.cat((pxy, pwh), 1)  # 预测框
-            
-            # 使用CIoU计算损失！
-            # 注意这里设置了CIoU=True
-            iou = bbox_iou(pbox, tbox[i], CIoU=True).squeeze()
-            
-            # CIoU损失 = 1 - CIoU
-            lbox += (1.0 - iou).mean()
+        return (lbox + lobj + lcls) * bs, torch.cat((lbox, lobj, lcls)).detach()
 
-为什么CIoU比GIoU更好？
+5.3 KITTI 数据集支持
+-------------------------------------------------------------------------------
+文件位置：data/kitti.yaml
 
-假设场景：
-- 真实框：宽高比 2:1
-- 预测框A：IoU=0.7，中心点距离近，宽高比 1:1
-- 预测框B：IoU=0.7，中心点距离远，宽高比 2:1
+KITTI 类别：
+0: Car (轿车)
+1: Van (厢式货车)
+2: Truck (卡车)
+3: Pedestrian (行人)
+4: Person_sitting (坐着的人)
+5: Cyclist (骑自行车的人)
+6: Tram (电车)
+7: Misc (其他)
 
-GIoU会认为A和B一样好，因为它们IoU相同。
+数据转换脚本：data/convert_kitti_to_yolo.py
+- 将 KITTI 格式转换为 YOLO 格式
+- 支持数据集划分（训练/验证/测试）
+- 格式：class_id center_x center_y width height (归一化)
 
-但CIoU会：
-- 惩罚A的宽高比不匹配
-- 惩罚B的中心点距离远
-- 让模型更全面地优化边界框
-
-这就是CIoU能提升定位精度的原因！
-
-================================================================================
-5. 整体数据流图
+六、检测与推理流程
 ================================================================================
 
-输入图像 (batch, 3, 640, 640)
-         │
-         ▼
-┌────────────────────────────────────────────────────────────┐
-│                        Backbone                              │
-│                    CSPDarknet53 + SPPF                      │
-└────────────────────────────────────────────────────────────┘
-         │
-         ├──► P3 (batch, 256, 80, 80)    ──┐
-         │                                    │
-         ├──► P4 (batch, 512, 40, 40)    ──┤
-         │                                    │
-         └──► P5 (batch, 1024, 20, 20)   ──┤
-                                              │
-                                              ▼
-┌────────────────────────────────────────────────────────────┐
-│                          Neck                               │
-│                    BiFPN (双向特征金字塔)                    │
-│                                                              │
-│  自顶向下路径：传递语义信息                                   │
-│  P5 ──► 上采样 ──► 融合(P4) ──► 上采样 ──► 融合(P3)       │
-│                                                              │
-│  自底向上路径：传递细节信息                                   │
-│  P3 ──► 下采样 ──► 融合(P4) ──► 下采样 ──► 融合(P5)       │
-│                                                              │
-│  关键特性：                                                   │
-│  - 可学习的权重融合                                          │
-│  - 多输入节点（3个输入的加权融合）                           │
-│  - 残差连接（保留原始特征）                                   │
-└────────────────────────────────────────────────────────────┘
-         │
-         ├──► 增强的P3特征 ──┐
-         │                    │
-         ├──► 增强的P4特征 ──┤
-         │                    │
-         └──► 增强的P5特征 ──┤
-                              │
-                              ▼
-┌────────────────────────────────────────────────────────────┐
-│                          Head                               │
-│                      三个检测头                              │
-│                                                              │
-│  P3检测头 (小目标)：输出 (batch, 3, 80, 80, 85)          │
-│  P4检测头 (中目标)：输出 (batch, 3, 40, 40, 85)          │
-│  P5检测头 (大目标)：输出 (batch, 3, 20, 20, 85)          │
-│                                                              │
-│  输出格式：85 = 4(坐标) + 1(置信度) + 80(类别)            │
-└────────────────────────────────────────────────────────────┘
-         │
-         ▼
-┌────────────────────────────────────────────────────────────┐
-│                        损失计算                              │
-│                                                              │
-│  总损失 = 定位损失 + 置信度损失 + 分类损失                   │
-│                                                              │
-│  定位损失（CIoU）：                                          │
-│    L_box = λ_box * mean(1 - CIoU)                          │
-│    优化目标：边界框的重叠、位置、宽高比                       │
-│                                                              │
-│  置信度损失（BCE）：                                         │
-│    L_obj = λ_obj * BCE(pred_obj, target_obj)               │
-│    优化目标：判断锚框是否包含目标                             │
-│                                                              │
-│  分类损失（BCE）：                                           │
-│    L_cls = λ_cls * BCE(pred_cls, target_cls)               │
-│    优化目标：正确分类目标类别                                 │
-└────────────────────────────────────────────────────────────┘
+6.1 检测流程
+-------------------------------------------------------------------------------
+文件位置：detect.py
 
-================================================================================
-6. 训练流程说明
+推理流程：
+1. 加载训练好的模型
+   - 支持多种后端：PyTorch、ONNX、TensorRT 等
+
+2. 数据加载
+   - 支持：图像、视频、目录、摄像头、RTSP 流
+
+3. 预处理
+   - 调整尺寸
+   - 归一化
+   - 转换为 Tensor
+
+4. 模型推理
+   - 前向传播获得原始输出
+
+5. 后处理
+   - NMS (非极大值抑制)
+   - 置信度阈值过滤
+   - 坐标缩放回原始尺寸
+
+6. 结果输出
+   - 绘制检测框和标签
+   - 保存结果图像/视频
+   - 支持实时显示
+
+6.2 检测可视化
+-------------------------------------------------------------------------------
+使用 OpenCV 实现：
+- 绘制边界框
+- 显示类别标签和置信度
+- 支持不同颜色区分类别
+- 支持视频流实时显示
+
+七、总结与改进效果预期
 ================================================================================
 
-【完整的训练流程】
+7.1 核心改进总结
+-------------------------------------------------------------------------------
 
-1. 初始化阶段
-   - 设置随机种子
-   - 选择设备（CPU/GPU）
-   - 加载数据集配置
-   - 创建模型
-   - 加载预训练权重（迁移学习）
+改进项1：BiFPN 特征融合
+- 双向多轮融合
+- 可学习的加权融合
+- 多输入特征融合
+- 预期效果：提升小目标检测能力，减少密集场景漏检
 
-2. 数据准备阶段
-   - 创建数据加载器（DataLoader）
-   - 数据增强（Mosaic, 随机仿射, HSV增强等）
-   - 自动锚框计算（AutoAnchor）
+改进项2：CIoU 损失函数
+- 考虑重叠面积
+- 考虑中心点距离
+- 考虑宽高比一致性
+- 预期效果：提升定位精度，更快的收敛速度
 
-3. 优化器设置
-   - 选择优化器（SGD/Adam/AdamW）
-   - 设置学习率调度器
-   - 初始化EMA（指数移动平均）
+7.2 针对自动驾驶场景的优化
+-------------------------------------------------------------------------------
 
-4. 训练循环
-   for epoch in range(num_epochs):
-       # 训练阶段
-       model.train()
-       for batch in dataloader:
-           # 前向传播
-           predictions = model(images)
-           
-           # 计算损失（使用CIoU）
-           loss, loss_items = compute_loss(predictions, targets)
-           
-           # 反向传播
-           loss.backward()
-           
-           # 更新参数
-           optimizer.step()
-           optimizer.zero_grad()
-           
-           # 更新EMA
-           ema.update(model)
-       
-       # 验证阶段
-       if epoch % val_interval == 0:
-           model.eval()
-           with torch.no_grad():
-               # 计算mAP
-               results, maps = validate(model, val_dataloader)
-           
-           # 保存最佳模型
-           if results['map50'] > best_map:
-               best_map = results['map50']
-               torch.save(model.state_dict(), 'best.pt')
-       
-       # 保存定期检查点
-       torch.save(model.state_dict(), 'last.pt')
+KITTI 数据集特点：
+- 包含大量交通场景
+- 目标大小差异大（行人 vs 远处的卡车）
+- 密集场景（多辆汽车、多个行人）
+- 小目标多（远处的交通参与者）
 
-【关键的训练技巧】
+改进的针对性：
+1. BiFPN 增强小目标特征表达
+   - 小目标在 P3 特征图（高分辨率）
+   - 通过双向融合，P3 可以获得高层语义信息
+   - 加权融合可以自动学习小目标的重要性
 
-1. 迁移学习
-   - 使用在COCO上预训练的权重
-   - 冻结骨干网络（可选）
-   - 微调颈部和检测头
+2. CIoU 提升定位精度
+   - 自动驾驶对位置精度要求高
+   - 精确的距离估计依赖准确的边界框
+   - CIoU 的宽高比一致性有助于对齐目标形状
 
-2. 学习率调度
-   - Warmup：前几个epoch使用较低学习率
-   - Cosine Annealing：余弦退火学习率
-   - 或 StepLR：阶梯式下降
+7.3 实验预期指标
+-------------------------------------------------------------------------------
 
-3. 数据增强
-   - Mosaic：4张图拼接，增加样本多样性
-   - MixUp：图像混合
-   - 随机仿射变换
-   - HSV颜色空间增强
-   - 随机翻转
+与原始 YOLOv5s 对比的预期改进：
 
-4. 指数移动平均（EMA）
-   - 维护模型参数的移动平均
-   - 评估时使用EMA模型
-   - 通常能获得更好的性能
+1. mAP (mean Average Precision)
+   - 预期提升：2-5%
+   - 小目标 AP 提升更显著
+
+2. 定位精度
+   - 使用 CIoU 后，回归误差降低
+   - 边界框与真实框的 IoU 更高
+
+3. 检测速度
+   - BiFPN 增加了少量计算
+   - 但仍保持实时检测能力（>30 FPS）
+   - 与原始 YOLOv5s 相比，速度下降 < 10%
 
 ================================================================================
-7. 推理流程说明
-================================================================================
-
-【推理流程】
-
-1. 加载模型
-   - 加载训练好的权重
-   - 设置为评估模式
-   - 设备迁移（CPU/GPU）
-
-2. 预处理输入
-   - 读取图像/视频
-   - 调整尺寸到640x640
-   - 归一化（0-255 → 0-1）
-   - 维度转换（HWC → CHW）
-   - 增加batch维度
-
-3. 前向传播
-   outputs = model(input_tensor)
-
-4. 后处理
-   - 置信度过滤：移除低置信度检测
-   - NMS（非极大值抑制）：移除重叠检测框
-     - 计算IoU
-     - 保留置信度最高的框
-     - 移除IoU超过阈值的重叠框
-   - 坐标缩放：将640x640的坐标映射回原始图像尺寸
-
-5. 可视化
-   - 绘制检测框
-   - 绘制类别标签和置信度
-   - 保存或显示结果
-
-【NMS详细说明】
-
-非极大值抑制（Non-Maximum Suppression）的目的是：
-同一个目标可能被多个锚框检测到，需要保留最好的那个。
-
-步骤：
-1. 按置信度排序所有检测框
-2. 选择置信度最高的框作为保留框
-3. 计算其他框与保留框的IoU
-4. 移除IoU超过阈值的框（认为是同一个目标）
-5. 重复2-4，直到所有框都被处理
-
-例子：
-检测到3个框：
-- 框A：置信度0.9，坐标(x1,y1,x2,y2)
-- 框B：置信度0.8，与A的IoU=0.7
-- 框C：置信度0.7，与A的IoU=0.2
-
-NMS过程：
-1. 排序：A(0.9) > B(0.8) > C(0.7)
-2. 保留A
-3. 计算IoU：
-   - IoU(A,B)=0.7 > 阈值(0.45) → 移除B
-   - IoU(A,C)=0.2 < 阈值(0.45) → 保留C
-4. 最终结果：A和C
-
-================================================================================
-总结
-================================================================================
-
-本项目实现了基于改进YOLOv5s的目标检测算法，主要改进点：
-
-1. **BiFPN特征融合**
-   - 双向路径：自顶向下 + 自底向上
-   - 可学习权重：让模型自动学习不同特征的重要性
-   - 多输入节点：每个节点接收多个方向的特征
-   - 特别适合小目标检测和密集场景
-
-2. **CIoU损失函数**
-   - 同时优化重叠面积、中心点距离、宽高比
-   - 比GIoU收敛更快，定位更精确
-   - 自适应平衡因子α，让训练更稳定
-
-3. **KITTI数据集支持**
-   - 自动驾驶场景的8类目标
-   - 完整的配置文件和转换脚本
-   - 适合验证自动驾驶场景的检测性能
-
-4. **完整的系统实现**
-   - 数据预处理模块
-   - 模型改进模块（BiFPN）
-   - 训练验证模块
-   - 检测结果可视化模块
-   - TensorBoard监控
-   - OpenCV视频流推理
-
-项目结构清晰，代码注释详细，适合进行学术研究和工程应用。
-
+                              文档结束
 ================================================================================

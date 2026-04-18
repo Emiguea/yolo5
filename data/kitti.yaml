@@ -1,0 +1,155 @@
+# KITTI Dataset Configuration
+# This configuration file is for the KITTI object detection dataset
+# KITTI is a popular autonomous driving dataset with 2D/3D object detection annotations
+# Dataset: http://www.cvlibs.net/datasets/kitti/eval_object.php?obj_benchmark=2d
+
+# Path settings
+path: ../datasets/kitti  # dataset root dir
+train: images/train  # train images (relative to 'path')
+val: images/val  # val images (relative to 'path')
+test: images/test  # test images (optional)
+
+# Number of classes
+nc: 8  # number of classes
+
+# Class names
+# KITTI has 8 classes for 2D object detection
+# Note: 'DontCare' class is used for objects that should be ignored during evaluation
+names:
+  0: Car
+  1: Van
+  2: Truck
+  3: Pedestrian
+  4: Person_sitting
+  5: Cyclist
+  6: Tram
+  7: Misc
+
+# Download URL (optional)
+# You can download the KITTI dataset from:
+# http://www.cvlibs.net/datasets/kitti/eval_object.php?obj_benchmark=2d
+# Required files:
+# - data_object_image_2.zip (12GB) - left color images of object data set
+# - data_object_label_2.zip (5MB) - training labels of object data set
+download: |
+  # KITTI Dataset Download Instructions
+  # 1. Visit: http://www.cvlibs.net/datasets/kitti/eval_object.php?obj_benchmark=2d
+  # 2. Download the following files:
+  #    - data_object_image_2.zip (Training image set)
+  #    - data_object_label_2.zip (Training labels)
+  # 3. Extract to the following structure:
+  #    kitti/
+  #    ├── images/
+  #    │   ├── train/
+  #    │   │   ├── 000000.png
+  #    │   │   ├── 000001.png
+  #    │   │   └── ...
+  #    │   └── val/
+  #    │       ├── 007481.png
+  #    │       └── ...
+  #    └── labels/
+  #        ├── train/
+  #        │   ├── 000000.txt
+  #        │   ├── 000001.txt
+  #        │   └── ...
+  #        └── val/
+  #            ├── 007481.txt
+  #            └── ...
+
+# KITTI Label Format to YOLO Format Conversion
+# Original KITTI label format (each line in .txt file):
+# 1 type                    # Describes the type of object: 'Car', 'Van', 'Truck',
+#                           # 'Pedestrian', 'Person_sitting', 'Cyclist', 'Tram',
+#                           # 'Misc' or 'DontCare'
+# 2 truncated               # Float from 0 (non-truncated) to 1 (truncated), where
+#                           # truncated refers to the object leaving image boundaries
+# 3 occluded                # Integer (0,1,2,3) indicating occlusion state:
+#                           # 0 = fully visible, 1 = partly occluded
+#                           # 2 = largely occluded, 3 = unknown
+# 4 alpha                   # Observation angle of object, ranging [-pi..pi]
+# 5 bbox_left bbox_top     # 2D bounding box of object in the image (0-based index):
+# 6 bbox_right bbox_bottom # contains left, top, right, bottom pixel coordinates
+# 7 height width length    # 3D object dimensions: height, width, length (in meters)
+# 8 x y z                  # 3D object location x,y,z in camera coordinates (in meters)
+# 9 rotation_y             # Rotation ry around Y-axis in camera coordinates [-pi..pi]
+# 10 score                 # Only for results: Float, indicating confidence in
+#                           # detection, needed for p/r curves, higher is better.
+
+# YOLO format (each line in .txt file):
+# class_id center_x center_y width height
+# where all values are normalized to [0, 1]
+
+# Conversion notes:
+# - KITTI image size: 1242 x 375 pixels (width x height)
+# - bbox_left, bbox_top, bbox_right, bbox_bottom are in pixel coordinates
+# - center_x = (bbox_left + bbox_right) / (2 * image_width)
+# - center_y = (bbox_top + bbox_bottom) / (2 * image_height)
+# - width = (bbox_right - bbox_left) / image_width
+# - height = (bbox_bottom - bbox_top) / image_height
+
+# Data augmentation settings
+# These settings can be used during training to improve model robustness
+augment:
+  # Mosaic augmentation
+  mosaic: 1.0  # probability of applying mosaic augmentation
+  mosaic_scale: 0.5  # scale factor for mosaic
+  
+  # Random affine transformations
+  degrees: 0.0  # image rotation (+/- deg)
+  translate: 0.1  # image translation (+/- fraction)
+  scale: 0.5  # image scale (+/- gain)
+  shear: 0.0  # image shear (+/- deg)
+  perspective: 0.0  # image perspective (+/- fraction), range 0-0.001
+  
+  # Color space augmentation
+  hsv_h: 0.015  # image HSV-Hue augmentation (fraction)
+  hsv_s: 0.7  # image HSV-Saturation augmentation (fraction)
+  hsv_v: 0.4  # image HSV-Value augmentation (fraction)
+  
+  # Geometric augmentation
+  flipud: 0.0  # image flip up-down (probability)
+  fliplr: 0.5  # image flip left-right (probability)
+  
+  # Other augmentation
+  mixup: 0.0  # image mixup (probability)
+  copy_paste: 0.0  # segment copy-paste (probability)
+
+# Training settings
+# These are typical hyperparameters used for KITTI training
+hyp:
+  lr0: 0.01  # initial learning rate (SGD=1E-2, Adam=1E-3)
+  lrf: 0.01  # final OneCycleLR learning rate (lr0 * lrf)
+  momentum: 0.937  # SGD momentum/Adam beta1
+  weight_decay: 0.0005  # optimizer weight decay 5e-4
+  warmup_epochs: 3.0  # warmup epochs (fractions ok)
+  warmup_momentum: 0.8  # warmup initial momentum
+  warmup_bias_lr: 0.1  # warmup initial bias lr
+  box: 0.05  # box loss gain
+  cls: 0.5  # cls loss gain
+  cls_pw: 1.0  # cls BCELoss positive_weight
+  obj: 1.0  # obj loss gain (scale with pixels)
+  obj_pw: 1.0  # obj BCELoss positive_weight
+  iou_t: 0.20  # IoU training threshold
+  anchor_t: 4.0  # anchor-multiple threshold
+  # anchors: 3  # anchors per output layer (0 to ignore)
+  fl_gamma: 0.0  # focal loss gamma (efficientDet default gamma=1.5)
+  hsv_h: 0.015  # image HSV-Hue augmentation (fraction)
+  hsv_s: 0.7  # image HSV-Saturation augmentation (fraction)
+  hsv_v: 0.4  # image HSV-Value augmentation (fraction)
+  degrees: 0.0  # image rotation (+/- deg)
+  translate: 0.1  # image translation (+/- fraction)
+  scale: 0.5  # image scale (+/- gain)
+  shear: 0.0  # image shear (+/- deg)
+  perspective: 0.0  # image perspective (+/- fraction), range 0-0.001
+  flipud: 0.0  # image flip up-down (probability)
+  fliplr: 0.5  # image flip left-right (probability)
+  mosaic: 1.0  # image mosaic (probability)
+  mixup: 0.0  # image mixup (probability)
+  copy_paste: 0.0  # segment copy-paste (probability)
+
+# Notes for KITTI dataset:
+# 1. The KITTI dataset has a total of 7481 training images
+# 2. Common split: 80% train (5984 images), 20% val (1497 images)
+# 3. Image dimensions: 1242 x 375 pixels (width x height)
+# 4. The 'DontCare' class should be ignored during training and evaluation
+# 5. KITTI has varying object sizes, making it suitable for testing small object detection improvements

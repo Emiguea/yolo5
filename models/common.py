@@ -3,6 +3,8 @@
 
 import math
 import warnings
+from functools import wraps
+from pathlib import Path
 
 import numpy as np
 import requests
@@ -10,6 +12,13 @@ import torch
 import torch.nn as nn
 from PIL import Image, ImageDraw, ImageFont
 from torch.cuda import amp
+
+
+def check_version(current="0.0.0", minimum="0.0.0", name="version "):
+    """Check version vs minimum required version."""
+    current, minimum = (Path(x).stem for x in (current, minimum))
+    result = current.split(".") >= minimum.split(".")
+    return result
 
 
 def autopad(k, p=None, d=1):
@@ -103,6 +112,55 @@ class CBAM(nn.Module):
         return self.spatial_attention(self.channel_attention(x))
 
 
+class SimAM(nn.Module):
+    """SimAM: A Simple, Parameter-Free Attention Module for Convolutional Neural Networks.
+    
+    Reference: https://arxiv.org/abs/2107.00470
+    
+    Key advantages for small object detection:
+    1. Parameter-free design - no additional trainable parameters
+    2. 3D attention weights - both channel and spatial dimensions
+    3. Statistical-based - enhances features that differ from the mean
+    4. Small object friendly - small objects often appear as "outliers" in feature maps
+    
+    Args:
+        e_lambda: coefficient λ in Eqn (5), default 1e-4
+    """
+
+    def __init__(self, e_lambda=1e-4):
+        """Initialize SimAM attention module."""
+        super().__init__()
+        self.activation = nn.Sigmoid()
+        self.e_lambda = e_lambda
+
+    def forward(self, x):
+        """Forward pass through SimAM attention module.
+        
+        The formula for attention weight calculation:
+            y = (x - μ)² / (4 * (σ² + λ)) + 0.5
+        
+        Where:
+            μ: mean value of each channel
+            σ²: variance of each channel
+            λ: e_lambda parameter for numerical stability
+        
+        Args:
+            x: input feature tensor [N, C, H, W]
+        
+        Returns:
+            attended feature tensor with same shape as input
+        """
+        b, c, h, w = x.size()
+        n = h * w - 1
+
+        x_mean = x.mean(dim=[2, 3], keepdim=True)
+        x_minus_mu_square = (x - x_mean).pow(2)
+
+        y = x_minus_mu_square / (4 * (x_minus_mu_square.sum(dim=[2, 3], keepdim=True) / n + self.e_lambda)) + 0.5
+
+        return x * self.activation(y)
+
+
 class Concat(nn.Module):
     """Concatenate a list of tensors along dimension."""
 
@@ -125,7 +183,7 @@ class AutoShape(nn.Module):
     multi_label = False  # NMS multiple labels per box
     classes = None  # (optional list) filter by class, i.e. = [0, 15, 16] for COCO persons, cats and dogs
     max_det = 1000  # maximum number of detections per image
-    amp = False  # Automatic Mixed Precision (AMP) inference
+    _amp = False  # Automatic Mixed Precision (AMP) inference
 
     def __init__(self, model, verbose=True):
         """Initialize AutoShape with given model and verbosity."""
@@ -182,7 +240,7 @@ class AutoShape(nn.Module):
 
             # Post-process
             y = non_max_suppression(
-                y if self.amp else y.float(),
+                y if self._amp else y.float(),
                 conf_thres=self.conf,
                 iou_thres=self.iou,
                 classes=self.classes,

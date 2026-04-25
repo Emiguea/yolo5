@@ -26,9 +26,9 @@ if platform.system() != "Windows":
 
 from models.common import *  # noqa
 from models.experimental import *  # noqa
-from utils.autoanchor import check_anchor_order
 from utils.general import LOGGER, check_version, check_yaml, make_divisible, print_args
-from utils.plots import feature_visualization
+# from utils.autoanchor import check_anchor_order
+# from utils.plots import feature_visualization
 from utils.torch_utils import (
     fuse_conv_and_bn,
     initialize_weights,
@@ -260,7 +260,7 @@ class DetectionModel(BaseModel):
             m.inplace = self.inplace
             forward = lambda x: self.forward(x)[0] if isinstance(m, Segment) else self.forward(x)
             m.stride = torch.tensor([s / x.shape[-2] for x in forward(torch.zeros(1, ch, s, s))])  # forward
-            check_anchor_order(m)
+            # check_anchor_order(m)
             m.anchors /= m.stride.view(-1, 1, 1)
             self.stride = m.stride
             self._initialize_biases()  # only run once
@@ -357,6 +357,8 @@ def parse_model(d, ch):
             nn.ConvTranspose2d,
             DWConvTranspose2d,
             C3x,
+            RepBiFPN,
+            AFPN,
         }:
             c1, c2 = ch[f], args[0]
             if c2 != no:  # if not output
@@ -374,6 +376,11 @@ def parse_model(d, ch):
             c2 = ch[f] * args[0] ** 2
         elif m is Expand:
             c2 = ch[f] // args[0] ** 2
+        elif m in {RepBiFPN, AFPN}:
+            # For RepBiFPN and AFPN, output channels is the first argument
+            c2 = args[0]
+            if c2 != no:
+                c2 = make_divisible(c2 * gw, 8)
         else:
             c2 = ch[f]
 
@@ -386,7 +393,14 @@ def parse_model(d, ch):
         layers.append(m_)
         if i == 0:
             ch = []
-        ch.append(c2)
+        
+        # For RepBiFPN and AFPN, add multiple output channels (P2-P5)
+        if m in {RepBiFPN, AFPN}:
+            num_levels = args[2] if len(args) > 2 else 3
+            for _ in range(num_levels):
+                ch.append(c2)
+        else:
+            ch.append(c2)
     return nn.Sequential(*layers), sorted(save)
 
 

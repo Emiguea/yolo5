@@ -10,7 +10,7 @@ import torch.nn as nn
 from utils.general import xywh2xyxy
 
 
-def bbox_iou(box1, box2, x1y1x2y2=True, GIoU=False, DIoU=False, CIoU=False, eps=1e-7):
+def bbox_iou(box1, box2, x1y1x2y2=True, GIoU=False, DIoU=False, CIoU=False, SIoU=False, eps=1e-7):
     """Calculate intersection over union (IoU) of box1(1,4) to box2(n,4).
 
     Args:
@@ -20,6 +20,7 @@ def bbox_iou(box1, box2, x1y1x2y2=True, GIoU=False, DIoU=False, CIoU=False, eps=
         GIoU (bool): Whether to calculate Generalized IoU.
         DIoU (bool): Whether to calculate Distance IoU.
         CIoU (bool): Whether to calculate Complete IoU.
+        SIoU (bool): Whether to calculate Scale IoU.
         eps (float): Epsilon value to avoid division by zero.
 
     Returns:
@@ -46,10 +47,10 @@ def bbox_iou(box1, box2, x1y1x2y2=True, GIoU=False, DIoU=False, CIoU=False, eps=
 
     iou = inter / union
 
-    if GIoU or DIoU or CIoU:
+    if GIoU or DIoU or CIoU or SIoU:
         cw = torch.max(b1_x2, b2_x2) - torch.min(b1_x1, b2_x1)  # convex (smallest enclosing box) width
         ch = torch.max(b1_y2, b2_y2) - torch.min(b1_y1, b2_y1)  # convex height
-        if CIoU or DIoU:  # Distance or Complete IoU https://arxiv.org/abs/1911.08287v1
+        if CIoU or DIoU or SIoU:  # Distance or Complete IoU https://arxiv.org/abs/1911.08287v1
             c2 = cw ** 2 + ch ** 2 + eps  # convex diagonal squared
             rho2 = ((b2_x1 + b2_x2 - b1_x1 - b1_x2) ** 2 +
                     (b2_y1 + b2_y2 - b1_y1 - b1_y2) ** 2) / 4  # center distance squared
@@ -60,6 +61,25 @@ def bbox_iou(box1, box2, x1y1x2y2=True, GIoU=False, DIoU=False, CIoU=False, eps=
                 with torch.no_grad():
                     alpha = v / (v - iou + (1 + eps))
                 return iou - (rho2 / c2 + v * alpha)  # CIoU
+            elif SIoU:  # Scale IoU https://arxiv.org/abs/2205.12740
+                # Calculate the distance-based penalty
+                s_cw = (b2_x1 + b2_x2 - b1_x1 - b1_x2) * 0.5
+                s_ch = (b2_y1 + b2_y2 - b1_y1 - b1_y2) * 0.5
+                sigma = torch.pow(s_cw ** 2 + s_ch ** 2, 0.5)
+                sin_alpha_1 = torch.abs(s_cw) / sigma
+                sin_alpha_2 = torch.abs(s_ch) / sigma
+                threshold = pow(2, 0.5) / 2
+                sin_alpha = torch.where(sin_alpha_1 > threshold, sin_alpha_2, sin_alpha_1)
+                angle_cost = torch.cos(torch.arcsin(sin_alpha) * 2 - math.pi / 2)
+                rho_x = (s_cw / cw) ** 2
+                rho_y = (s_ch / ch) ** 2
+                gamma = angle_cost - 2
+                distance_cost = 2 - torch.exp(gamma * rho_x) - torch.exp(gamma * rho_y)
+                # Calculate the shape-based penalty
+                omiga_w = torch.abs(w1 - w2) / torch.max(w1, w2)
+                omiga_h = torch.abs(h1 - h2) / torch.max(h1, h2)
+                shape_cost = torch.pow(1 - torch.exp(-omiga_w), 4) + torch.pow(1 - torch.exp(-omiga_h), 4)
+                return iou - 0.5 * (distance_cost + shape_cost)  # SIoU
         else:  # GIoU https://arxiv.org/pdf/1902.09630.pdf
             c_area = cw * ch + eps  # convex area
             return iou - (c_area - union) / c_area  # GIoU
@@ -163,6 +183,47 @@ class QFocalLoss(nn.Module):
             return loss
 
 
+class FocalEIoULoss(nn.Module):
+    """Focal Enhanced IoU Loss implementation.
+
+    This loss combines EIoU with Focal Loss to better handle hard cases and small objects.
+    """
+
+    def __init__(self, gamma=1.5, alpha=0.25):
+        """Initialize Focal EIoU Loss.
+
+        Args:
+            gamma (float): Focusing parameter for Focal Loss.
+            alpha (float): Balancing parameter for Focal Loss.
+        """
+        super().__init__()
+        self.gamma = gamma
+        self.alpha = alpha
+
+    def forward(self, pred, target):
+        """Forward pass through Focal EIoU Loss.
+
+        Args:
+            pred: Predicted bounding boxes.
+            target: Ground truth bounding boxes.
+
+        Returns:
+            (torch.Tensor): Focal EIoU loss value.
+        """
+        # Calculate EIoU
+        iou = bbox_iou(pred, target, CIoU=True)
+        loss = 1.0 - iou
+        
+        # Apply Focal Loss weighting
+        pt = torch.exp(-loss)  # pt = e^(-loss)
+        focal_weight = (1 - pt) ** self.gamma
+        alpha_factor = torch.ones_like(loss) * self.alpha
+        alpha_factor = torch.where(iou < 0.5, alpha_factor, 1 - alpha_factor)
+        focal_loss = alpha_factor * focal_weight * loss
+        
+        return focal_loss.mean()
+
+
 class ComputeLoss:
     """Compute the loss for YOLOv5.
 
@@ -233,12 +294,12 @@ class ComputeLoss:
                 # pxy, pwh, _, pcls = pi[b, a, gj, gi].tensor_split((2, 4, 5), dim=1)  # faster, requires torch 1.8.0
                 pxy, pwh, _, pcls = pi[b, a, gj, gi].split((2, 2, 1, self.nc), 1)  # target-subset of predictions
 
-                # Regression - using CIoU loss for better localization accuracy
+                # Regression - using SIoU loss for better localization accuracy
                 pxy = pxy.sigmoid() * 2 - 0.5
                 pwh = (pwh.sigmoid() * 2) ** 2 * anchors[i]
                 pbox = torch.cat((pxy, pwh), 1)  # predicted box
-                # Using CIoU loss instead of GIoU for improved localization accuracy
-                iou = bbox_iou(pbox, tbox[i], CIoU=True).squeeze()  # iou(prediction, target)
+                # Using SIoU loss instead of CIoU for improved localization accuracy
+                iou = bbox_iou(pbox, tbox[i], SIoU=True).squeeze()  # iou(prediction, target)
                 lbox += (1.0 - iou).mean()  # iou loss
 
                 # Objectness

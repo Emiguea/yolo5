@@ -362,10 +362,12 @@ class BiFPN_Head(nn.Module):
 
 
 class RepBiFPN_Conv(nn.Module):
-    """Reparameterized BiFPN convolution module.
+    """Reparameterized BiFPN convolution module in RepVGG style.
     
     This module implements the reparameterization technique for BiFPN convolutions,
-    which allows for faster inference by merging batch normalization into convolution weights.
+    following the RepVGG block design:
+    - Training: multiple branches (3x3 + 1x1)
+    - Inference: single branch (fused convolution)
     """
 
     def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, groups=1):
@@ -386,19 +388,25 @@ class RepBiFPN_Conv(nn.Module):
         self.stride = stride
         self.padding = padding
         self.groups = groups
-        
-        # Main convolution
-        self.conv = nn.Conv2d(
-            in_channels, out_channels, kernel_size, stride, padding, groups=groups, bias=False
-        )
-        self.bn = nn.BatchNorm2d(out_channels)
         self.act = nn.SiLU()
         
-        # 1x1 branch for reparameterization
-        self.conv_1x1 = nn.Conv2d(
+        # Training mode: multiple branches
+        self.training_mode = True
+        
+        # Main 3x3 convolution branch
+        self.conv3x3 = nn.Conv2d(
+            in_channels, out_channels, kernel_size, stride, padding, groups=groups, bias=False
+        )
+        self.bn3x3 = nn.BatchNorm2d(out_channels)
+        
+        # 1x1 convolution branch
+        self.conv1x1 = nn.Conv2d(
             in_channels, out_channels, 1, stride, 0, groups=groups, bias=False
         )
-        self.bn_1x1 = nn.BatchNorm2d(out_channels)
+        self.bn1x1 = nn.BatchNorm2d(out_channels)
+        
+        # Deploy mode: single fused convolution
+        self.conv = None
 
     def forward(self, x):
         """Forward pass through RepBiFPN convolution module.
@@ -409,55 +417,83 @@ class RepBiFPN_Conv(nn.Module):
         Returns:
             Output tensor after convolution and activation
         """
-        if self.training:
+        if self.training_mode:
             # Training mode: use both branches
-            y = self.act(self.bn(self.conv(x)))
-            y += self.act(self.bn_1x1(self.conv_1x1(x)))
+            y = self.act(self.bn3x3(self.conv3x3(x)))
+            y += self.act(self.bn1x1(self.conv1x1(x)))
             return y
         else:
-            # Inference mode: use merged weights
+            # Inference mode: use fused convolution
             return self.act(self.conv(x))
 
-    def fuse(self):
-        """Fuse batch normalization into convolution weights for faster inference.
+    def switch_to_deploy(self):
+        """Switch to deployment mode by fusing branches into a single convolution.
         
         Returns:
-            Fused RepBiFPN convolution module
+            self: Deploy mode RepBiFPN convolution module
         """
-        # Fuse main branch
-        conv_weight, conv_bias = self._fuse_conv_bn(self.conv, self.bn)
+        if not self.training_mode:
+            return self
+        
+        # Fuse 3x3 branch
+        conv3x3_weight, conv3x3_bias = self._fuse_conv_bn(self.conv3x3, self.bn3x3)
         
         # Fuse 1x1 branch
-        conv_1x1_weight, conv_1x1_bias = self._fuse_conv_bn(self.conv_1x1, self.bn_1x1)
+        conv1x1_weight, conv1x1_bias = self._fuse_conv_bn(self.conv1x1, self.bn1x1)
         
-        # Create new convolution with merged weights
+        # Create fused convolution
         fused_conv = nn.Conv2d(
             self.in_channels, self.out_channels, self.kernel_size, 
             self.stride, self.padding, groups=self.groups, bias=True
         )
         
         # Merge weights
-        fused_weight = conv_weight.clone()
-        # Add 1x1 weights to the center of the kernel
+        fused_weight = conv3x3_weight.clone()
+        # Add 1x1 weights to the center of the 3x3 kernel
         if self.kernel_size > 1:
             center = self.kernel_size // 2
-            fused_weight[:, :, center, center] += conv_1x1_weight.squeeze()
+            fused_weight[:, :, center, center] += conv1x1_weight.squeeze()
         else:
-            fused_weight += conv_1x1_weight
+            fused_weight += conv1x1_weight
         
         # Merge biases
-        fused_bias = conv_bias + conv_1x1_bias
+        fused_bias = conv3x3_bias + conv1x1_bias
         
         fused_conv.weight.data = fused_weight
         fused_conv.bias.data = fused_bias
         
-        # Replace with fused convolution
+        # Switch to deploy mode
         self.conv = fused_conv
-        delattr(self, 'conv_1x1')
-        delattr(self, 'bn')
-        delattr(self, 'bn_1x1')
+        self.training_mode = False
+        
+        # Remove training-specific layers
+        delattr(self, 'conv3x3')
+        delattr(self, 'bn3x3')
+        delattr(self, 'conv1x1')
+        delattr(self, 'bn1x1')
         
         return self
+
+    def fuse(self):
+        """Fuse batch normalization into convolution weights and return a new module.
+        
+        Returns:
+            New fused RepBiFPN convolution module
+        """
+        # Create a new instance
+        fused_module = RepBiFPN_Conv(
+            self.in_channels, self.out_channels, self.kernel_size, 
+            self.stride, self.padding, self.groups
+        )
+        
+        # Fuse branches
+        fused_module.conv3x3 = self.conv3x3
+        fused_module.bn3x3 = self.bn3x3
+        fused_module.conv1x1 = self.conv1x1
+        fused_module.bn1x1 = self.bn1x1
+        fused_module.switch_to_deploy()
+        
+        return fused_module
 
     def _fuse_conv_bn(self, conv, bn):
         """Fuse convolution and batch normalization layers.
@@ -601,16 +637,24 @@ class RepBiFPN_Layer(nn.Module):
         else:
             return [bu_P3, bu_P4, bu_P5]
 
+    def switch_to_deploy(self):
+        """Switch to deployment mode by fusing all RepBiFPN_Conv modules.
+        
+        Returns:
+            self: Deploy mode RepBiFPN layer
+        """
+        for module in self.modules():
+            if isinstance(module, RepBiFPN_Conv):
+                module.switch_to_deploy()
+        return self
+
     def fuse(self):
         """Fuse batch normalization layers for faster inference.
         
         Returns:
             Fused RepBiFPN layer
         """
-        for module in self.modules():
-            if isinstance(module, RepBiFPN_Conv):
-                module.fuse()
-        return self
+        return self.switch_to_deploy()
 
 
 class RepBiFPN(nn.Module):
@@ -668,15 +712,28 @@ class RepBiFPN(nn.Module):
 
         return features
 
+    def switch_to_deploy(self):
+        """Switch to deployment mode by fusing all RepBiFPN layers.
+        
+        Returns:
+            self: Deploy mode RepBiFPN module
+        """
+        for layer in self.bifpn_layers:
+            layer.switch_to_deploy()
+        # Also fuse projection layers if they contain RepBiFPN_Conv
+        for module in self.projections:
+            for submodule in module.modules():
+                if isinstance(submodule, RepBiFPN_Conv):
+                    submodule.switch_to_deploy()
+        return self
+
     def fuse(self):
         """Fuse batch normalization layers for faster inference.
         
         Returns:
             Fused RepBiFPN module
         """
-        for layer in self.bifpn_layers:
-            layer.fuse()
-        return self
+        return self.switch_to_deploy()
 
 
 class AFPN_Attention(nn.Module):
